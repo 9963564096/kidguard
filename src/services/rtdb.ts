@@ -48,7 +48,7 @@ export const ensureAuthenticatedUser = () => {
 
 export type StreamMode = "camera" | "audio" | "screen";
 
-export const norm = (code: string) => (code || "").trim().toUpperCase();
+export const norm = (code: string) => (code || "").replace(/\s+/g, "").toUpperCase();
 export const pathRef = (code: string, sub = "") =>
   ref(db, `devices/${norm(code)}${sub ? `/${sub}` : ""}`);
 const streamChannel = (mode: StreamMode) => mode === "screen" ? "screen" : mode === "audio" ? "audio" : "stream";

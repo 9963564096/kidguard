@@ -274,7 +274,11 @@ export const pairChildDevice = async (parentUid: string, code: string, customMod
   const c = norm(code);
   if (!c) throw new Error("Invalid pairing code");
   const existing = (await claimCode(c, parentUid)) || {};
-  const deviceId = norm(existing.deviceId || `dev_${c}`);
+  const deviceIdValue = existing.deviceId;
+  if (typeof deviceIdValue !== "string" || !deviceIdValue.trim()) {
+    throw new Error("This pairing code is not linked to a child device ID. Reopen the child app and refresh its pairing code.");
+  }
+  const deviceId = norm(deviceIdValue);
   const childId = deviceId;
   const deviceModelName = customModelName?.trim() || existing.deviceModelName || `Device ${c}`;
   const now = Date.now();
@@ -283,13 +287,29 @@ export const pairChildDevice = async (parentUid: string, code: string, customMod
     get(pathRef(deviceId)),
     get(ref(db, `parents/${parentUid}/children/${deviceId}`)),
   ]);
+  const childUid = existing.childUid || stableSnap.val()?.childUid || childSnap.val()?.childUid;
+  if (typeof childUid !== "string" || !childUid.trim()) {
+    throw new Error("The child account UID is missing for this pairing code. Reopen the child app and refresh its pairing code.");
+  }
+  for (const [recordName, record] of [
+    ["device code", legacySnap.val()],
+    ["stable device", stableSnap.val()],
+    ["parent child", childSnap.val()],
+  ] as const) {
+    if (record?.parentUid != null && record.parentUid !== parentUid) {
+      throw new Error(`The ${recordName} is already linked to another parent account. Unlink it there or use a new pairing code.`);
+    }
+    if (record?.childUid != null && record.childUid !== childUid) {
+      throw new Error(`The ${recordName} is already bound to another child account. Use the child account that created this pairing code.`);
+    }
+  }
   const deviceRecord = {
     ...(legacySnap.val() || {}),
     ...(stableSnap.val() || {}),
     ...(childSnap.val() || {}),
     childId,
     deviceId,
-    childUid: existing.childUid || stableSnap.val()?.childUid || childSnap.val()?.childUid,
+    childUid,
     parentUid,
     pairingCode: c,
     deviceModelName,
@@ -302,7 +322,7 @@ export const pairChildDevice = async (parentUid: string, code: string, customMod
     ts: now,
     timestamp: new Date(now).toISOString(),
   };
-  await update(ref(db), {
+  await update(ref(db), sanitizeForRTDB({
     [`parents/${parentUid}/children/${deviceId}`]: deviceRecord,
     [`devices/${deviceId}`]: deviceRecord,
     [`devices/${c}/childId`]: childId,
@@ -313,7 +333,7 @@ export const pairChildDevice = async (parentUid: string, code: string, customMod
     [`devices/${c}/status`]: "paired",
     [`devices/${c}/isPaired`]: true,
     [`devices/${c}/childUid`]: deviceRecord.childUid,
-  });
+  }));
   return deviceRecord as any;
 };
 
