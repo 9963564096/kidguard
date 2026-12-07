@@ -316,9 +316,9 @@ class ParentWebRtcService {
   // ========================================================================
 
   /// Connects to Child Screen Mirror stream
-  Future<bool> startScreenMirror({required String pairingCode}) async {
-    final cleanCode = pairingCode.trim();
-    if (cleanCode.isEmpty) return false;
+  Future<bool> startScreenMirror({required String deviceId}) async {
+    final cleanDeviceId = deviceId.trim();
+    if (cleanDeviceId.isEmpty) return false;
 
     _isScreenConnecting = true;
     onStatusUpdate?.call('Initiating screen mirror session…');
@@ -326,7 +326,7 @@ class ParentWebRtcService {
 
     try {
       await initializeRenderers();
-      await stopScreenMirror(cleanCode);
+      await stopScreenMirror(cleanDeviceId);
 
       _screenPeerConnection = await createPeerConnection(_rtcConfiguration);
 
@@ -355,7 +355,7 @@ class ParentWebRtcService {
       _screenPeerConnection!.onIceCandidate = (RTCIceCandidate candidate) async {
         final now = DateTime.now().millisecondsSinceEpoch;
         await _rtdbClient.updatePath(
-          'devices/$cleanCode/screen/parentCandidates/$now',
+          'devices/$cleanDeviceId/screen/parentCandidates/$now',
           {
             'candidate': candidate.candidate,
             'sdpMid': candidate.sdpMid,
@@ -377,7 +377,7 @@ class ParentWebRtcService {
       await _screenPeerConnection!.setLocalDescription(offer);
 
       // 0. Pre-emptively clear stale screen signaling
-      await _rtdbClient.updatePath('devices/$cleanCode/screen', {
+      await _rtdbClient.updatePath('devices/$cleanDeviceId/screen', {
         'offer': null,
         'answer': null,
         'childCandidates': null,
@@ -386,7 +386,7 @@ class ParentWebRtcService {
       });
 
       await _rtdbClient.updatePath(
-        'devices/$cleanCode/screen',
+        'devices/$cleanDeviceId/screen',
         {
           'offer': {
             'type': offer.type,
@@ -402,7 +402,7 @@ class ParentWebRtcService {
 
       final now = DateTime.now().millisecondsSinceEpoch;
       await _rtdbClient.updatePath(
-        'devices/$cleanCode/control',
+        'devices/$cleanDeviceId/control',
         {
           'command': 'startScreenShare',
           'commandId': 'cmd_${now}_screen',
@@ -412,7 +412,7 @@ class ParentWebRtcService {
         },
       );
 
-      _startScreenAnswerListener(cleanCode);
+      _startScreenAnswerListener(cleanDeviceId);
       return true;
     } catch (e) {
       _isScreenConnecting = false;
@@ -424,13 +424,13 @@ class ParentWebRtcService {
     }
   }
 
-  void _startScreenAnswerListener(String pairingCode) {
+  void _startScreenAnswerListener(String deviceId) {
     _screenSignalingTimer?.cancel();
     _screenSignalingTimer = Timer.periodic(const Duration(milliseconds: 1200), (_) async {
       if (_screenPeerConnection == null) return;
 
       try {
-        final screenNode = await _rtdbClient.getPath('devices/$pairingCode/screen');
+        final screenNode = await _rtdbClient.getPath('devices/$deviceId/screen');
         if (screenNode is Map<String, dynamic>) {
           final answer = screenNode['answer'] as Map<String, dynamic>?;
 
@@ -468,7 +468,7 @@ class ParentWebRtcService {
   }
 
   /// Stops screen mirror session
-  Future<void> stopScreenMirror(String pairingCode) async {
+  Future<void> stopScreenMirror(String deviceId) async {
     _screenSignalingTimer?.cancel();
     _screenSignalingTimer = null;
     _isScreenConnecting = false;
@@ -482,10 +482,10 @@ class ParentWebRtcService {
       }
       screenRenderer.srcObject = null;
 
-      if (pairingCode.isNotEmpty) {
+      if (deviceId.isNotEmpty) {
         final now = DateTime.now().millisecondsSinceEpoch;
         await _rtdbClient.updatePath(
-          'devices/$pairingCode/control',
+          'devices/$deviceId/control',
           {
             'command': 'stopScreenShare',
             'commandId': 'cmd_${now}_stopScreen',
@@ -495,7 +495,7 @@ class ParentWebRtcService {
           },
         );
         await _rtdbClient.updatePath(
-          'devices/$pairingCode/screen',
+          'devices/$deviceId/screen',
           {
             'status': 'standby',
             'isSharing': false,

@@ -710,14 +710,14 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                 child: OutlinedButton.icon(
                   onPressed: () async {
                     if (webRtc.isScreenConnected || webRtc.isScreenConnecting) {
-                      await widget.viewModel.stopScreenMirror(device.pairingCode);
+                      await widget.viewModel.stopScreenMirror(device.deviceId);
                       setState(() => _showScreenView = false);
                     } else {
                       setState(() {
                         _showScreenView = true;
                         _showCameraView = false;
                       });
-                      await widget.viewModel.startScreenMirror(device.pairingCode);
+                      await widget.viewModel.startScreenMirror(device.deviceId);
                     }
                   },
                   icon: Icon(
@@ -893,7 +893,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                                       ),
                                       const SizedBox(height: 4),
                                       Text(
-                                        'Signaling over RTDB: /devices/${device.pairingCode}/screen',
+                                        'Signaling over RTDB: /devices/${device.deviceId}/screen',
                                         textAlign: TextAlign.center,
                                         style: const TextStyle(color: Colors.white54, fontSize: 10, fontFamily: 'monospace'),
                                       ),
@@ -925,7 +925,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                       tooltip: 'Stop Screen Mirror',
                       style: IconButton.styleFrom(backgroundColor: Colors.red.withOpacity(0.8)),
                       onPressed: () async {
-                        await widget.viewModel.stopScreenMirror(device.pairingCode);
+                        await widget.viewModel.stopScreenMirror(device.deviceId);
                         setState(() => _showScreenView = false);
                       },
                     ),

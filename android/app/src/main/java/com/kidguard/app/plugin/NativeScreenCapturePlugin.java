@@ -169,23 +169,24 @@ public class NativeScreenCapturePlugin extends Plugin {
         String refreshToken = call.getString("refreshToken");
         String apiKey = call.getString("apiKey");
         String databaseURL = call.getString("databaseURL");
-        String targetDeviceId = deviceId == null || deviceId.trim().isEmpty()
-                ? pairingCode
-                : deviceId;
-        if (targetDeviceId == null || targetDeviceId.trim().isEmpty() ||
+        if (deviceId == null || !deviceId.trim().matches("[A-Za-z0-9_-]{4,128}") ||
                 idToken == null || idToken.trim().isEmpty() ||
                 refreshToken == null || refreshToken.trim().isEmpty() ||
                 apiKey == null || apiKey.trim().isEmpty() ||
                 databaseURL == null || databaseURL.trim().isEmpty()) {
-            call.reject("Authenticated heartbeat configuration is missing.");
+            call.reject("A stable device ID and authenticated heartbeat configuration are required.");
             return;
         }
 
         Intent serviceIntent = new Intent(getContext(), HeartbeatForegroundService.class);
         serviceIntent.setAction(HeartbeatForegroundService.ACTION_START);
         putStringExtra(call, serviceIntent, HeartbeatForegroundService.EXTRA_CODE, "pairingCode");
-        serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_DEVICE_ID, targetDeviceId.trim());
-        putStringExtra(call, serviceIntent, HeartbeatForegroundService.EXTRA_PARENT_UID, "parentUid");
+        serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_DEVICE_ID, deviceId.trim());
+        String parentUid = call.getString("parentUid");
+        serviceIntent.putExtra(
+                HeartbeatForegroundService.EXTRA_PARENT_UID,
+                parentUid == null ? "" : parentUid.trim()
+        );
         serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_TOKEN, idToken);
         serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_REFRESH_TOKEN, refreshToken);
         serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_API_KEY, apiKey);

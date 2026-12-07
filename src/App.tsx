@@ -481,17 +481,16 @@ const AppContent: React.FC = () => {
     if (
       selectedRole !== 'child' ||
       !childHardwareId ||
+      !pairingCode ||
       Capacitor.getPlatform() !== 'android' ||
       !Capacitor.isPluginAvailable('NativeScreenCapture')
     ) {
       return;
     }
 
-    let active = true;
     const startHeartbeat = async () => {
       try {
         const credentials = await getNativeStreamingCredentials();
-        if (!active) return;
         await NativeScreenCapture.startHeartbeatService({
           deviceId: childHardwareId,
           pairingCode,
@@ -502,15 +501,11 @@ const AppContent: React.FC = () => {
           databaseURL: credentials.databaseURL,
         });
       } catch (error) {
-        if (active) console.error('[KidGuard] Failed to start native heartbeat service:', error);
+        console.error('[KidGuard] Failed to start native heartbeat service:', error);
       }
     };
 
     void startHeartbeat();
-    return () => {
-      active = false;
-      stopNativeHeartbeatService();
-    };
   }, [selectedRole, pairingCode, childHardwareId, childParentUid]);
 
   useEffect(() => {
@@ -574,7 +569,10 @@ const AppContent: React.FC = () => {
   useEffect(() => {
     if (selectedRole !== 'child' || !currentUser || childHardwareId) return;
     const savedDeviceId = localStorage.getItem('kidguard_device_id')?.trim();
-    const deviceId = (savedDeviceId || `dev_${currentUser.uid.slice(0, 8)}`).toUpperCase();
+    const validSavedId = savedDeviceId && /^DEV_[A-Z0-9_-]{4,128}$/i.test(savedDeviceId);
+    const deviceId = validSavedId
+      ? savedDeviceId.toUpperCase()
+      : `DEV_${currentUser.uid.slice(0, 8)}`.toUpperCase();
     localStorage.setItem('kidguard_device_id', deviceId);
     setChildHardwareId(deviceId);
   }, [selectedRole, currentUser?.uid, childHardwareId]);

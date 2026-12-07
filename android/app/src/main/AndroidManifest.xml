@@ -130,6 +130,7 @@
             android:name=".service.HeartbeatForegroundService"
             android:enabled="true"
             android:exported="false"
+            android:directBootAware="true"
             android:stopWithTask="false"
             android:foregroundServiceType="dataSync" />
 

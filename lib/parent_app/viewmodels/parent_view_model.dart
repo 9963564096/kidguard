@@ -289,13 +289,13 @@ class ParentViewModel extends ChangeNotifier {
   }
 
   /// Starts real WebRTC screen mirror
-  Future<bool> startScreenMirror(String pairingCode) async {
-    return await _webRtcService.startScreenMirror(pairingCode: pairingCode);
+  Future<bool> startScreenMirror(String deviceId) async {
+    return await _webRtcService.startScreenMirror(deviceId: deviceId);
   }
 
   /// Stops screen mirror
-  Future<void> stopScreenMirror(String pairingCode) async {
-    await _webRtcService.stopScreenMirror(pairingCode);
+  Future<void> stopScreenMirror(String deviceId) async {
+    await _webRtcService.stopScreenMirror(deviceId);
   }
 
   /// Starts real one-way remote audio
@@ -339,12 +339,12 @@ class ParentViewModel extends ChangeNotifier {
 
   /// Unlinks child device
   Future<void> unpairDevice(String pairingCode) async {
-    await _webRtcService.stopCameraStream(pairingCode);
-    await _webRtcService.stopScreenMirror(pairingCode);
-    await _webRtcService.stopAudioStream(pairingCode);
-
     final deviceIndex = _devices.indexWhere((d) => d.pairingCode == pairingCode);
     final ChildDevice? device = deviceIndex >= 0 ? _devices[deviceIndex] : null;
+
+    await _webRtcService.stopCameraStream(pairingCode);
+    await _webRtcService.stopScreenMirror(device?.deviceId ?? pairingCode);
+    await _webRtcService.stopAudioStream(pairingCode);
 
     if (device != null) {
       _devices.removeAt(deviceIndex);

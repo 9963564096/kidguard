@@ -211,7 +211,7 @@ class DeviceTelemetryPayload {
   );
 }
 
-/// Screen Frame Data payload matching Firebase RTDB path /devices/{pairingCode}/screen
+/// Screen Frame Data payload matching Firebase RTDB path /devices/{deviceId}/screen
 class ScreenFramePayload {
   final String frame; // Base64 data URL e.g. "data:image/jpeg;base64,..."
   final String activeApp;

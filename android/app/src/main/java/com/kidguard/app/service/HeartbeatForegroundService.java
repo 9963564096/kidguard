@@ -101,11 +101,9 @@ public class HeartbeatForegroundService extends Service {
             }
             if (deviceId != null && !deviceId.trim().isEmpty()) {
                 saveDeviceId(this, deviceId.trim());
-            } else if (code != null && !code.trim().isEmpty() && getDeviceId(this).isEmpty()) {
-                saveDeviceId(this, code.trim());
             }
-            if (parentUid != null && !parentUid.trim().isEmpty()) {
-                saveParentUid(this, parentUid.trim());
+            if (parentUid != null) {
+                saveParentUid(this, parentUid);
             }
             if (token != null && !token.trim().isEmpty()) {
                 cachedToken = token.trim();
@@ -351,8 +349,7 @@ public class HeartbeatForegroundService extends Service {
     public static String getDeviceId(Context context) {
         if (context == null) return "";
         String value = preferences(context).getString("deviceId", "");
-        if (value == null || value.trim().isEmpty()) return getCode(context).toUpperCase();
-        return value.trim().toUpperCase();
+        return value != null ? value.trim().toUpperCase() : "";
     }
 
     public static void saveParentUid(Context context, String parentUid) {
@@ -407,7 +404,25 @@ public class HeartbeatForegroundService extends Service {
     public static String getDatabaseURL(Context context) {
         if (context == null) return DB_URL;
         String value = preferences(context).getString("dbUrl", DB_URL);
-        return value != null && !value.trim().isEmpty() ? value.trim() : DB_URL;
+        if (value == null || value.trim().isEmpty()) return DB_URL;
+
+        String databaseURL = value.trim();
+        if (!isValidDatabaseURL(databaseURL)) {
+            Log.w(TAG, "Invalid Firebase database URL; using the default database URL.");
+            return DB_URL;
+        }
+        return databaseURL.replaceAll("/+$", "");
+    }
+
+    private static boolean isValidDatabaseURL(String databaseURL) {
+        try {
+            URL url = new URL(databaseURL);
+            String protocol = url.getProtocol();
+            return ("https".equalsIgnoreCase(protocol) || "http".equalsIgnoreCase(protocol))
+                    && !url.getHost().isEmpty();
+        } catch (IOException error) {
+            return false;
+        }
     }
 
     private static boolean isValidDeviceId(String deviceId) {

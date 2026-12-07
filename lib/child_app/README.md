@@ -29,7 +29,7 @@ A standalone, production-ready child device companion client built in Flutter us
 - **Camera Streaming** (`CameraStreamService`): Real device hardware camera capture (`navigator.mediaDevices.getUserMedia`) with back/front lens switching (`Helper.switchCamera`) and live WebRTC signaling over RTDB.
 - **Screen Mirroring** (`ScreenMirrorService`): Real Android 14 `MediaProjection` screen capture using `navigator.mediaDevices.getDisplayMedia` with real video tracks streamed over WebRTC peer connections.
 - **Microphone Audio** (`AudioStreamService`): Real physical microphone capture with echo cancellation and noise suppression streamed over peer connection.
-- Signaling paths: `/devices/{pairingCode}/stream` and `/devices/{pairingCode}/screen`.
+- Signaling paths: `/devices/{pairingCode}/stream` for camera and `/devices/{deviceId}/screen` for screen mirroring.
 
 ### 4. Android 14 (API 34) Foreground Services (`flutter_foreground_task`)
 - **Plugin**: `flutter_foreground_task: ^8.1.0` via `ForegroundTaskService`
@@ -78,7 +78,7 @@ lib/child_app/
 - `/devices/{pairingCode}/telemetry/battery`: Real battery level, isCharging, state, voltage, temperature
 - `/devices/{pairingCode}/location`: Real latitude, longitude, speed, accuracy, timestamp
 - `/devices/{pairingCode}/stream`: WebRTC camera signaling (offer, answer, childCandidates, parentCandidates)
-- `/devices/{pairingCode}/screen`: WebRTC display media signaling and frame status
+- `/devices/{deviceId}/screen`: WebRTC display media signaling and frame status
 - `/devices/{pairingCode}/audio`: WebRTC microphone stream signaling
 - `/devices/{pairingCode}/control`: Remote parent command dispatch (`startStream`, `startScreenShare`, etc.)
 - `/devices/{pairingCode}/presence`: Automated online heartbeat

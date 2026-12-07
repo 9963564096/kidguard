@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' as android_plugins;
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:firebase_database/firebase_database.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../auth/auth_service.dart';
 import '../data/models/telemetry_payload.dart';
@@ -185,9 +186,20 @@ class ChildViewModel extends ChangeNotifier {
     // 1. Fetch real physical Android hardware device model and stable ID
     await _detectPhysicalHardwareInfo();
 
-    // 2. Use stable hardware ID if available to ensure persistence after reinstall
-    _deviceId = _stableHardwareId ?? 'dev_flutter_${Random().nextInt(900000) + 100000}';
-    _childId = 'child_$_deviceId';
+    // 2. Persist a stable identity locally and reuse it across app restarts/reinstalls.
+    // Android hardware ID is the first choice; a generated ID is persisted as fallback.
+    final prefs = await SharedPreferences.getInstance();
+    const deviceIdKey = 'kidguard_device_id';
+    final savedDeviceId = prefs.getString(deviceIdKey)?.trim();
+    final hardwareId = _stableHardwareId?.trim();
+    final fallbackId = 'DEV_FLUTTER_${Random().nextInt(900000) + 100000}';
+    _deviceId = (savedDeviceId != null && savedDeviceId.isNotEmpty)
+        ? savedDeviceId.toUpperCase()
+        : (hardwareId != null && hardwareId.isNotEmpty
+            ? hardwareId.toUpperCase()
+            : fallbackId);
+    await prefs.setString(deviceIdKey, _deviceId);
+    _childId = _deviceId;
 
     // 3. Start Android 14 (API 34) Foreground Task Service
     await foregroundTaskService.startProtectionService(
@@ -316,9 +328,18 @@ class ChildViewModel extends ChangeNotifier {
     };
 
     await _rtdbClient.updatePath('pending_binds/$_pairingCode', payload);
+    await _rtdbClient.updatePath('devices/$_deviceId', {
+      'deviceId': _deviceId,
+      'childId': _childId,
+      'childUid': _childUid,
+      'pairingCode': _pairingCode,
+      'deviceModelName': _deviceModelName,
+      'status': 'pending_bind',
+    });
     await _rtdbClient.updatePath('devices/$_pairingCode', {
       'deviceId': _deviceId,
       'childId': _childId,
+      'childUid': _childUid,
       'pairingCode': _pairingCode,
       'deviceModelName': _deviceModelName,
       'status': 'pending_bind',
@@ -328,16 +349,19 @@ class ChildViewModel extends ChangeNotifier {
   Future<void> _bindChildUidToDevice() async {
     final childUid = _childUid;
     if (childUid == null) throw StateError('Child Firebase Auth UID is unavailable.');
-    final result = await FirebaseDatabase.instance
-        .ref('devices/$_pairingCode/childUid')
-        .runTransaction((currentValue) {
-      if (currentValue == null || currentValue == childUid) {
-        return Transaction.success(childUid);
+
+    for (final deviceKey in {_deviceId, _pairingCode}) {
+      final result = await FirebaseDatabase.instance
+          .ref('devices/$deviceKey/childUid')
+          .runTransaction((currentValue) {
+        if (currentValue == null || currentValue == childUid) {
+          return Transaction.success(childUid);
+        }
+        return Transaction.abort();
+      }, applyLocally: false);
+      if (!result.committed || result.snapshot.value != childUid) {
+        throw StateError('This device identity is already bound to another child account.');
       }
-      return Transaction.abort();
-    }, applyLocally: false);
-    if (!result.committed || result.snapshot.value != childUid) {
-      throw StateError('This device code is already bound to another child account.');
     }
   }
 
@@ -402,6 +426,7 @@ class ChildViewModel extends ChangeNotifier {
         onUpdateToParent: (data) {
           if (_parentUid != null && _childId != null) {
             _rtdbClient.updatePath('parents/$_parentUid/children/$_childId/location', data);
+            _rtdbClient.updatePath('devices/$_deviceId/location', data);
             _rtdbClient.updatePath('devices/$_pairingCode/location', data);
           }
         },
@@ -412,17 +437,18 @@ class ChildViewModel extends ChangeNotifier {
       onUpdateToParent: (data) {
         if (_parentUid != null && _childId != null) {
           _rtdbClient.updatePath('parents/$_parentUid/children/$_childId/telemetry/battery', data);
+          _rtdbClient.updatePath('devices/$_deviceId/telemetry/battery', data);
           _rtdbClient.updatePath('devices/$_pairingCode/telemetry/battery', data);
         }
       },
     );
     screenMirrorService.initializePermissionsOnce();
-    screenMirrorService.startBackgroundCommandListener(_pairingCode);
+    screenMirrorService.startBackgroundCommandListener(_deviceId);
   }
 
   /// Checks for parent remote control commands under /devices/{code}/control
   Future<void> _listenForRemoteCommands() async {
-    final control = await _rtdbClient.getPath('devices/$_pairingCode/control');
+    final control = await _rtdbClient.getPath('devices/$_deviceId/control');
     if (control is Map<String, dynamic>) {
       final cmd = control['command'] as String?;
       final ack = control['acknowledged'] as bool? ?? false;
@@ -470,6 +496,12 @@ class ChildViewModel extends ChangeNotifier {
           if (commandError != null) 'error': commandError,
           'executedAt': DateTime.now().millisecondsSinceEpoch,
         });
+        await _rtdbClient.updatePath('devices/$_deviceId/control', {
+          'acknowledged': true,
+          'success': commandSuccess,
+          if (commandError != null) 'error': commandError,
+          'executedAt': DateTime.now().millisecondsSinceEpoch,
+        });
         notifyListeners();
       }
     }
@@ -498,7 +530,7 @@ class ChildViewModel extends ChangeNotifier {
 
     try {
       final success = await screenMirrorService.startScreenShare(
-        _pairingCode,
+        _deviceId,
         fps: fps,
         batteryLevel: _batteryLevel ?? 100,
         deviceModel: _deviceModelName,
@@ -521,7 +553,7 @@ class ChildViewModel extends ChangeNotifier {
   /// Stops Screen Mirroring cleanly
   Future<bool> stopScreenMirror() async {
     _isRequestingScreenPermission = false;
-    final success = await screenMirrorService.stopScreenShare(_pairingCode);
+    final success = await screenMirrorService.stopScreenShare(_deviceId);
     _screenMirrorError = null;
     notifyListeners();
     return success;
@@ -552,6 +584,7 @@ class ChildViewModel extends ChangeNotifier {
         'lastSeen': now,
       };
       
+      await _rtdbClient.updatePath('devices/$_deviceId/presence', presence);
       await _rtdbClient.updatePath('devices/$_pairingCode/presence', presence);
       if (_parentUid != null && _childId != null) {
         await _rtdbClient.updatePath('parents/$_parentUid/children/$_childId/presence', presence);
@@ -563,6 +596,7 @@ class ChildViewModel extends ChangeNotifier {
           'isCharging': _isCharging,
           'updatedAt': now,
         };
+        await _rtdbClient.updatePath('devices/$_deviceId/telemetry', telemetry);
         await _rtdbClient.updatePath('devices/$_pairingCode/telemetry', telemetry);
         if (_parentUid != null && _childId != null) {
           await _rtdbClient.updatePath('parents/$_parentUid/children/$_childId/telemetry', telemetry);
@@ -603,7 +637,7 @@ class ChildViewModel extends ChangeNotifier {
     locationService.stopTracking();
     batteryService.stopMonitoring();
     cameraStreamService.stopStream(_pairingCode);
-    await screenMirrorService.stopScreenShare(_pairingCode);
+    await screenMirrorService.stopScreenShare(_deviceId);
     await audioStreamService.stopAudioStream(_pairingCode);
 
     await generateNewPairingCode();

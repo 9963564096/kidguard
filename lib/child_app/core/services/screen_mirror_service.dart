@@ -19,7 +19,7 @@ class ScreenMirrorService {
   bool _isStreaming = false;
   bool _hasMediaProjectionConsent = false;
   bool _permissionsRequestedOnce = false;
-  String _currentPairingCode = '';
+  String _currentDeviceId = '';
 
   int _targetFps = 12;
   String _activeApp = 'Active Screen';
@@ -67,16 +67,16 @@ class ScreenMirrorService {
     }
   }
 
-  /// Starts continuous background listener on RTDB path: /devices/{pairingCode}/screen
-  void startBackgroundCommandListener(String pairingCode) {
-    final cleanCode = pairingCode.trim();
-    if (cleanCode.isEmpty) return;
+  /// Starts continuous background listener on RTDB path: /devices/{deviceId}/screen
+  void startBackgroundCommandListener(String deviceId) {
+    final cleanDeviceId = deviceId.trim();
+    if (cleanDeviceId.isEmpty) return;
 
-    if (_currentPairingCode == cleanCode && _backgroundListenerTimer != null && _backgroundListenerTimer!.isActive) {
+    if (_currentDeviceId == cleanDeviceId && _backgroundListenerTimer != null && _backgroundListenerTimer!.isActive) {
       return;
     }
 
-    _currentPairingCode = cleanCode;
+    _currentDeviceId = cleanDeviceId;
     _backgroundListenerTimer?.cancel();
 
     _checkRemoteScreenState();
@@ -87,10 +87,10 @@ class ScreenMirrorService {
 
   /// Evaluates remote state and triggers automatic start or pause
   Future<void> _checkRemoteScreenState() async {
-    if (_currentPairingCode.isEmpty) return;
+    if (_currentDeviceId.isEmpty) return;
 
     try {
-      final screenNode = await _rtdbClient.getPath('devices/$_currentPairingCode/screen');
+      final screenNode = await _rtdbClient.getPath('devices/$_currentDeviceId/screen');
       if (screenNode == null) return;
 
       String status = '';
@@ -126,7 +126,7 @@ class ScreenMirrorService {
 
       if (commandId.isNotEmpty && commandId != _lastProcessedCommandId) {
         _lastProcessedCommandId = commandId;
-        await _rtdbClient.updatePath('devices/$_currentPairingCode/screen', {
+        await _rtdbClient.updatePath('devices/$_currentDeviceId/screen', {
           'commandAcknowledged': true,
           'acknowledgedAt': DateTime.now().millisecondsSinceEpoch,
         });
@@ -169,9 +169,9 @@ class ScreenMirrorService {
 
       // Handle ICE Candidates
       _peerConnection!.onIceCandidate = (RTCIceCandidate candidate) async {
-        if (_currentPairingCode.isEmpty) return;
+        if (_currentDeviceId.isEmpty) return;
         await _rtdbClient.updatePath(
-          'devices/$_currentPairingCode/screen/childCandidates/${DateTime.now().millisecondsSinceEpoch}',
+          'devices/$_currentDeviceId/screen/childCandidates/${DateTime.now().millisecondsSinceEpoch}',
           {
             'candidate': candidate.candidate,
             'sdpMid': candidate.sdpMid,
@@ -184,7 +184,7 @@ class ScreenMirrorService {
       _frameCount = 0;
 
       // 3. Update RTDB status
-      await _rtdbClient.updatePath('devices/$_currentPairingCode/screen', {
+      await _rtdbClient.updatePath('devices/$_currentDeviceId/screen', {
         'status': 'mirroring',
         'isSharing': true,
         'fps': _targetFps,
@@ -226,10 +226,10 @@ class ScreenMirrorService {
   void _startScreenSignalingListener() {
     _signalingPollTimer?.cancel();
     _signalingPollTimer = Timer.periodic(const Duration(milliseconds: 1500), (_) async {
-      if (!_isStreaming || _currentPairingCode.isEmpty || _peerConnection == null) return;
+      if (!_isStreaming || _currentDeviceId.isEmpty || _peerConnection == null) return;
 
       try {
-        final screenNode = await _rtdbClient.getPath('devices/$_currentPairingCode/screen');
+        final screenNode = await _rtdbClient.getPath('devices/$_currentDeviceId/screen');
         if (screenNode is Map<String, dynamic>) {
           final offer = screenNode['offer'] as Map<String, dynamic>?;
           final answer = screenNode['answer'] as Map<String, dynamic>?;
@@ -243,7 +243,7 @@ class ScreenMirrorService {
               final createdAnswer = await _peerConnection!.createAnswer();
               await _peerConnection!.setLocalDescription(createdAnswer);
 
-              await _rtdbClient.updatePath('devices/$_currentPairingCode/screen/answer', {
+              await _rtdbClient.updatePath('devices/$_currentDeviceId/screen/answer', {
                 'type': createdAnswer.type,
                 'sdp': createdAnswer.sdp,
                 'answeredAt': DateTime.now().millisecondsSinceEpoch,
@@ -280,7 +280,7 @@ class ScreenMirrorService {
         _peerConnection = null;
       }
 
-      await _rtdbClient.updatePath('devices/$_currentPairingCode/screen', {
+      await _rtdbClient.updatePath('devices/$_currentDeviceId/screen', {
         'status': 'standby',
         'isSharing': false,
         'pausedAt': DateTime.now().millisecondsSinceEpoch,
@@ -302,26 +302,26 @@ class ScreenMirrorService {
 
   /// API: Starts screen share
   Future<bool> startScreenShare(
-    String pairingCode, {
+    String deviceId, {
     int fps = 12,
     String? activeApp,
     int? batteryLevel,
     String? deviceModel,
   }) async {
-    _currentPairingCode = pairingCode.trim();
+    _currentDeviceId = deviceId.trim();
     _targetFps = fps.clamp(1, 25);
     if (activeApp != null) _activeApp = activeApp;
     if (batteryLevel != null) _batteryLevel = batteryLevel;
     if (deviceModel != null) _deviceModel = deviceModel;
 
-    startBackgroundCommandListener(_currentPairingCode);
+    startBackgroundCommandListener(_currentDeviceId);
     return await _startRealScreenCapture();
   }
 
   /// API: Stops screen share
-  Future<bool> stopScreenShare(String pairingCode) async {
-    if (pairingCode.isNotEmpty) {
-      _currentPairingCode = pairingCode.trim();
+  Future<bool> stopScreenShare(String deviceId) async {
+    if (deviceId.isNotEmpty) {
+      _currentDeviceId = deviceId.trim();
     }
     return await _pauseRealScreenCapture();
   }

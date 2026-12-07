@@ -79,6 +79,7 @@ export const getNativeStreamingCredentials = async () => {
   if (!idToken) throw new Error("Firebase ID token is unavailable for native streaming.");
   const databaseURL = db.app.options.databaseURL;
   if (!databaseURL) throw new Error("Firebase Realtime Database URL is unavailable for native streaming.");
+  if (!firebaseConfig.apiKey) throw new Error("Firebase API key is unavailable for native streaming.");
 
   return {
     uid: user.uid,
@@ -292,6 +293,8 @@ export const pairChildDevice = async (parentUid: string, code: string, customMod
     parentUid,
     pairingCode: c,
     deviceModelName,
+    status: "paired",
+    isPaired: true,
     online: true,
     isOnline: true,
     lastSeen: now,
@@ -307,6 +310,9 @@ export const pairChildDevice = async (parentUid: string, code: string, customMod
     [`devices/${c}/parentUid`]: parentUid,
     [`devices/${c}/pairingCode`]: c,
     [`devices/${c}/deviceModelName`]: deviceModelName,
+    [`devices/${c}/status`]: "paired",
+    [`devices/${c}/isPaired`]: true,
+    [`devices/${c}/childUid`]: deviceRecord.childUid,
   });
   return deviceRecord as any;
 };
