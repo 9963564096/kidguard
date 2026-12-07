@@ -770,7 +770,6 @@ public class CameraForegroundService extends Service {
                     } finally {
                         client.clearCredentials();
                     }
-                    finally { client.clearCredentials(); }
                 });
             }
         } catch (Exception error) {
