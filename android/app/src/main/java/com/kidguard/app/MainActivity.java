@@ -37,7 +37,7 @@ public class MainActivity extends BridgeActivity {
   }
 
   @Override
-  protected void onDestroy() {
+  public void onDestroy() {
     if (userPresentReceiver != null) {
       unregisterReceiver(userPresentReceiver);
       userPresentReceiver = null;
