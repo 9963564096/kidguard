@@ -170,14 +170,28 @@ class ChildDevice {
         data['validGps'] ??
         data['hasValidGps'];
 
-    final online = _asBool(
-      presence['online'] ?? data['online'],
-      fallback: true,
-    );
-    final lastSeen = _asNullableInt(presence['lastSeen'] ?? data['lastSeen']);
-    final heartbeatAt = _asNullableInt(
-      presence['heartbeatAt'] ?? data['heartbeatAt'],
-    );
+    final online = data['online'] == true;
+    final lastSeen = _asTimestampMillis(presence['lastSeen'] ?? data['lastSeen']);
+    final heartbeatAt = <dynamic>[
+      data['lastHeartbeat'],
+      presence['heartbeatAt'],
+      data['heartbeatAt'],
+      data['ts'],
+      presence['lastSeen'],
+      data['lastSeen'],
+      data['timestamp'],
+    ]
+        .map(_asTimestampMillis)
+        .whereType<int>()
+        .fold<int?>(null, (latest, timestamp) =>
+            latest == null || timestamp > latest ? timestamp : latest);
+    final heartbeatAge = heartbeatAt == null
+        ? null
+        : DateTime.now().millisecondsSinceEpoch - heartbeatAt;
+    final isLive = online &&
+        heartbeatAge != null &&
+        heartbeatAge >= -5000 &&
+        heartbeatAge <= 45000;
     final audioStreaming = _asBool(
       data['audioStreaming'] ?? data['isAudioStreaming'],
     );
@@ -214,7 +228,7 @@ class ChildDevice {
       deviceModelName: model,
       platform: data['platform']?.toString() ?? 'android',
       status: data['status']?.toString() ?? 'paired',
-      isOnline: online,
+      isOnline: isLive,
       lastSeen: lastSeen,
       heartbeatAt: heartbeatAt,
       batteryLevel: level >= 0 ? level : 0,
@@ -279,6 +293,14 @@ class ChildDevice {
     if (value is int) return value;
     if (value is num) return value.toInt();
     return int.tryParse(value?.toString() ?? '');
+  }
+
+  static int? _asTimestampMillis(dynamic value) {
+    final numeric = _asNullableInt(value);
+    final timestamp = numeric ??
+        (value is String ? DateTime.tryParse(value)?.millisecondsSinceEpoch : null);
+    if (timestamp == null) return null;
+    return timestamp < 1000000000000 ? timestamp * 1000 : timestamp;
   }
 
   static double _asDouble(dynamic value, {double fallback = 0.0}) {

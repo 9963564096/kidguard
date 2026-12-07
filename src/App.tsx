@@ -46,8 +46,12 @@ import {
   signUpWithEmail,
   signOut as fbSignOut,
   onAuthStateChanged,
+  registerChildSessionCleanup,
+  setChildPresenceContext,
+  stopAllChildMonitoringAndStreams,
   getNativeStreamingCredentials,
   getOrCreateChildPairingCode,
+  isDeviceLive,
   sendEmailVerification,
   detectDeviceName,
   syncDeviceName
@@ -55,7 +59,7 @@ import {
 import { getPeerConfiguration, startChildWebRTCSession, startChildScreenShareSession } from './services/webrtc';
 import { NativeScreenCapture } from './services/nativeScreenCapture';
 import { pushNotif } from './services/notifPipeline';
-import { ref, update, set, onDisconnect, get, onValue } from 'firebase/database';
+import { ref, update, get, onValue } from 'firebase/database';
 import { ParentChildDevice, ConsoleNavSection, DeviceTelemetryData } from './types';
 import { Header } from './components/Header';
 import { Sidebar } from './components/Sidebar';
@@ -94,7 +98,7 @@ export const sendRemoteControlCommand = async (
   const controlRef = ref(database, `devices/${deviceId.trim().toUpperCase()}/control`);
   const commandId = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
-  await update(controlRef, {
+  await update(controlRef, sanitizeForRTDB({
     cmd: command,
     command,
     id: commandId,
@@ -104,7 +108,7 @@ export const sendRemoteControlCommand = async (
     ack: false,
     acknowledged: false,
     requestedAt: Date.now(),
-  });
+  }));
 };
 
 interface ErrorBoundaryState {
@@ -177,11 +181,9 @@ const stopNativeCameraService = () => {
   }
 };
 
-const stopNativeHeartbeatService = () => {
+const stopNativeChildServices = async () => {
   if (Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('NativeScreenCapture')) {
-    void NativeScreenCapture.stopHeartbeatService().catch((error: unknown) => {
-      console.error('[KidGuard] Failed to stop native heartbeat service:', error);
-    });
+    await NativeScreenCapture.stopAllChildServices();
   }
 };
 
@@ -238,6 +240,7 @@ const AppContent: React.FC = () => {
   const [currentSection, setCurrentSection] = useState<ConsoleNavSection>('devices');
   const [devices, setDevices] = useState<ParentChildDevice[]>([]);
   const [telemetryByCode, setTelemetryByCode] = useState<Record<string, DeviceTelemetryData>>({});
+  const [livenessNow, setLivenessNow] = useState(() => Date.now());
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isAddChildModalOpen, setIsAddChildModalOpen] = useState<boolean>(false);
@@ -251,7 +254,7 @@ const AppContent: React.FC = () => {
     return devices.map((dev) => {
       const code = normalizeDeviceCode(dev);
       const live = code ? telemetryByCode[code] : undefined;
-      if (!live) return dev;
+      if (!live) return { ...dev, isOnline: isDeviceLive(dev) };
 
       const mergedTelemetry = {
         ...(dev.telemetry || {}),
@@ -280,8 +283,9 @@ const AppContent: React.FC = () => {
         lastSeen: live.lastSeen || live.presence?.lastSeen || dev.presence?.lastSeen,
       };
 
-      return {
+      const mergedDevice = {
         ...dev,
+        online: live.online ?? dev.online,
         isOnline: live.isOnline ?? dev.isOnline,
         deviceModelName:
           live.deviceModelName ||
@@ -298,8 +302,19 @@ const AppContent: React.FC = () => {
         appUsage: live.appUsage && live.appUsage.length > 0 ? live.appUsage : dev.appUsage,
         notifications: live.notifications && live.notifications.length > 0 ? live.notifications : dev.notifications,
       };
+      return { ...mergedDevice, isOnline: isDeviceLive(mergedDevice) };
     });
-  }, [devices, telemetryByCode]);
+  }, [devices, telemetryByCode, livenessNow]);
+
+  useEffect(() => {
+    if (selectedRole !== 'parent') return;
+    const timer = window.setInterval(() => setLivenessNow(Date.now()), 10000);
+    const unregisterCleanup = registerChildSessionCleanup(() => window.clearInterval(timer));
+    return () => {
+      unregisterCleanup();
+      window.clearInterval(timer);
+    };
+  }, [selectedRole]);
 
   const filteredDevices = useMemo<ParentChildDevice[]>(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -397,6 +412,7 @@ const AppContent: React.FC = () => {
   const [childParentUid, setChildParentUid] = useState<string>('');
   const [copied, setCopied] = useState<boolean>(false);
   const lastTelemetryPushRef = useRef<number>(0);
+  const childSessionStoppedRef = useRef(false);
 
   const [batteryLevel, setBatteryLevel] = useState<number>(100);
   const [isCharging, setIsCharging] = useState<boolean>(false);
@@ -453,6 +469,19 @@ const AppContent: React.FC = () => {
 
   const childAudioStreamRef = useRef<MediaStream | null>(null);
   const audioPeerRef = useRef<RTCPeerConnection | null>(null);
+  const nativeListenerHandlesRef = useRef<{ remove: () => Promise<void> }[]>([]);
+
+  useEffect(() => {
+    if (selectedRole !== 'child' || !childHardwareId) {
+      setChildPresenceContext(null);
+      return;
+    }
+    setChildPresenceContext({
+      deviceId: childHardwareId,
+      parentUid: childParentUid || undefined,
+    });
+    return () => setChildPresenceContext(null);
+  }, [selectedRole, childHardwareId, childParentUid]);
 
   const [childStreamStatus, setChildStreamStatus] = useState<string>('');
   const [childScreenStatus, setChildScreenStatus] = useState<string>('');
@@ -488,9 +517,12 @@ const AppContent: React.FC = () => {
       return;
     }
 
+    let active = true;
     const startHeartbeat = async () => {
       try {
+        if (childSessionStoppedRef.current) return;
         const credentials = await getNativeStreamingCredentials();
+        if (!active || childSessionStoppedRef.current) return;
         await NativeScreenCapture.startHeartbeatService({
           deviceId: childHardwareId,
           pairingCode,
@@ -506,13 +538,21 @@ const AppContent: React.FC = () => {
     };
 
     void startHeartbeat();
+    return () => {
+      active = false;
+    };
   }, [selectedRole, pairingCode, childHardwareId, childParentUid]);
 
   useEffect(() => {
     if (selectedRole !== 'child' || !database || !childHardwareId || !pairingCode) return;
-    return onValue(ref(database, `devices/${childHardwareId}/parentUid`), (snap) => {
+    const unsubscribe = onValue(ref(database, `devices/${childHardwareId}/parentUid`), (snap) => {
       setChildParentUid(snap.val() || '');
     });
+    const unregisterCleanup = registerChildSessionCleanup(() => unsubscribe());
+    return () => {
+      unregisterCleanup();
+      unsubscribe();
+    };
   }, [selectedRole, childHardwareId, pairingCode]);
 
   useEffect(() => {
@@ -592,13 +632,23 @@ const AppContent: React.FC = () => {
       if (!active) return;
       unsubscribe = onAuthStateChanged(auth, (user: any) => {
         if (user) {
+          childSessionStoppedRef.current = false;
           const sessionUser = { uid: user.uid, email: user.email || '' };
           saveParentSession(sessionUser);
           setCurrentUser(sessionUser);
           setIsAuthenticated(true);
         } else {
+          void stopAllChildMonitoringAndStreams({
+            markOfflineInRtdb: false,
+            clearSession: true,
+          }).catch((error) => {
+            console.error('[KidGuard] Child session teardown after auth loss failed:', error);
+          });
           setCurrentUser(null);
           setIsAuthenticated(false);
+          setSelectedRole(null);
+          setDevices([]);
+          setTelemetryByCode({});
         }
         setIsAuthLoading(false);
       });
@@ -677,40 +727,10 @@ const AppContent: React.FC = () => {
     if (selectedRole !== 'child' || !database || !childHardwareId || !pairingCode) return;
 
     const stopBeat = startHeartbeat(childHardwareId);
-    const devicePresenceRef = ref(database, `devices/${childHardwareId}/presence/online`);
-    set(devicePresenceRef, true).catch(() => {});
-    onDisconnect(devicePresenceRef).set(false).catch(() => {});
-
-    let parentPresenceRef: ReturnType<typeof ref> | null = null;
-    let active = true;
-
-    const bindParentPresence = async () => {
-      try {
-        const snap = await get(ref(database!, `devices/${childHardwareId}`));
-        const deviceData = snap.val();
-        const targetParentUid = deviceData?.parentUid;
-        if (targetParentUid) setChildParentUid(targetParentUid);
-        if (!active || !targetParentUid) return;
-        parentPresenceRef = ref(
-          database!,
-          `parents/${targetParentUid}/children/${childHardwareId}/presence/online`
-        );
-        await set(parentPresenceRef, true);
-        await onDisconnect(parentPresenceRef).set(false);
-      } catch (err) {
-        console.warn('[KidGuard] Parent presence binding skip:', err);
-      }
-    };
-
-    bindParentPresence();
-
+    const unregisterCleanup = registerChildSessionCleanup(() => stopBeat());
     return () => {
-      active = false;
-      stopBeat();
-      set(devicePresenceRef, false).catch(() => {});
-      if (parentPresenceRef) {
-        set(parentPresenceRef, false).catch(() => {});
-      }
+      unregisterCleanup();
+      void stopBeat();
     };
   }, [selectedRole, childHardwareId, pairingCode]);
 
@@ -719,7 +739,13 @@ const AppContent: React.FC = () => {
   // ----------------------------------------------------
   const syncChildTelemetry = useCallback(
     async (force = false) => {
-      if (selectedRole !== 'child' || !database || !childHardwareId || !pairingCode) return;
+      if (
+        selectedRole !== 'child' ||
+        childSessionStoppedRef.current ||
+        !database ||
+        !childHardwareId ||
+        !pairingCode
+      ) return;
 
       const now = Date.now();
       if (!force && now - lastTelemetryPushRef.current < 4000) return;
@@ -728,6 +754,7 @@ const AppContent: React.FC = () => {
       try {
         const deviceRef = ref(database, `devices/${childHardwareId}`);
         const snap = await get(deviceRef);
+        if (childSessionStoppedRef.current) return;
         const data = snap.val();
 
         if (!data || data.status === 'unpaired' || data.status === 'deleted' || !data.parentUid || data.isPaired === false) {
@@ -770,7 +797,9 @@ const AppContent: React.FC = () => {
           guardian,
         });
 
+        if (childSessionStoppedRef.current) return;
         await update(ref(database, `devices/${childHardwareId}`), payload);
+        if (childSessionStoppedRef.current) return;
         await update(ref(database, `devices/${childHardwareId}/telemetry/battery`), {
           level: batteryLevel,
           isCharging,
@@ -779,12 +808,14 @@ const AppContent: React.FC = () => {
           health: batteryHealth,
           updatedAt: nowTs,
         });
+        if (childSessionStoppedRef.current) return;
         await update(ref(database, `devices/${childHardwareId}/location`), location);
 
+        if (childSessionStoppedRef.current) return;
         const parentUidToSync = data.parentUid || currentUser?.uid;
         if (!parentUidToSync) return;
 
-        await update(ref(database, `parents/${parentUidToSync}/children/${childHardwareId}`), {
+        await update(ref(database, `parents/${parentUidToSync}/children/${childHardwareId}`), sanitizeForRTDB({
           ...payload,
           parentUid: parentUidToSync,
           childUid: currentUser?.uid,
@@ -793,7 +824,7 @@ const AppContent: React.FC = () => {
           status: 'synced',
           isOnline: true,
           lastSeen: nowIso,
-        });
+        }));
       } catch (e) {
         console.warn('[KidGuard] RTDB telemetry sync skip:', e);
       }
@@ -816,28 +847,46 @@ const AppContent: React.FC = () => {
   );
 
   const syncChildTelemetryRef = useRef<((force?: boolean) => Promise<void>) | null>(null);
+  const syncChildTelemetryInFlightRef = useRef<Promise<void> | null>(null);
 
   useEffect(() => {
     syncChildTelemetryRef.current = syncChildTelemetry;
   }, [syncChildTelemetry]);
 
+  const runChildTelemetrySync = useCallback((force = false) => {
+    if (childSessionStoppedRef.current) return Promise.resolve();
+    const task = syncChildTelemetryRef.current?.(force);
+    if (!task) return Promise.resolve();
+    const trackedTask = task.finally(() => {
+      if (syncChildTelemetryInFlightRef.current === trackedTask) {
+        syncChildTelemetryInFlightRef.current = null;
+      }
+    });
+    syncChildTelemetryInFlightRef.current = trackedTask;
+    return trackedTask;
+  }, []);
+
   useEffect(() => {
     if (selectedRole !== 'child') return;
-    void syncChildTelemetryRef.current?.(false);
+    void runChildTelemetrySync(false);
   }, [selectedRole, pairingCode, batteryLevel, isCharging, location?.timestamp]);
 
   useEffect(() => {
     if (selectedRole !== 'child') return;
 
-    void syncChildTelemetryRef.current?.(true);
+    void runChildTelemetrySync(true);
     const heartbeatTimer = window.setInterval(() => {
-      void syncChildTelemetryRef.current?.(true);
+      void runChildTelemetrySync(true);
     }, 20000);
+    const unregisterCleanup = registerChildSessionCleanup(() => {
+      window.clearInterval(heartbeatTimer);
+    });
 
     return () => {
+      unregisterCleanup();
       window.clearInterval(heartbeatTimer);
     };
-  }, [selectedRole, pairingCode]);
+  }, [selectedRole, pairingCode, runChildTelemetrySync]);
 
   const hasPushedActiveRef = useRef(false);
 
@@ -1021,6 +1070,29 @@ const AppContent: React.FC = () => {
     setAudioSignalingStatus('');
   }, []);
 
+  const teardownChildRuntime = useCallback(async ({ clearSession }: { clearSession: boolean }) => {
+    childSessionStoppedRef.current = true;
+    screenCaptureDesiredRef.current = false;
+    cameraStartRequestedRef.current = false;
+    cleanupAudioWebRTC();
+    cleanupCameraHardware();
+    stopCachedScreenStream();
+    setAudioStreamActive(false);
+    setCameraStreamActive(false);
+    setScreenMirrorActive(false);
+    setSelectedRole(null);
+
+    const listenerHandles = nativeListenerHandlesRef.current.splice(0);
+    await Promise.all(listenerHandles.map((handle) => handle.remove()));
+    await syncChildTelemetryInFlightRef.current;
+    if (clearSession) await stopNativeChildServices();
+  }, [cleanupAudioWebRTC, cleanupCameraHardware]);
+
+  useEffect(
+    () => registerChildSessionCleanup(teardownChildRuntime),
+    [teardownChildRuntime]
+  );
+
   useEffect(() => {
     if (selectedRole !== 'child' || !audioStreamActive || !childHardwareId) {
       cleanupAudioWebRTC();
@@ -1032,6 +1104,7 @@ const AppContent: React.FC = () => {
 
     startChildWebRTCSession(childHardwareId, {
       mode: 'audio',
+      isCancelled: () => !isMounted || childSessionStoppedRef.current,
       onStream: (stream) => {
         childAudioStreamRef.current = stream;
       },
@@ -1073,7 +1146,9 @@ const AppContent: React.FC = () => {
   useEffect(() => {
     if (selectedRole !== 'child' || !childHardwareId) return;
 
+    let active = true;
     const unsubscribe = watchCmd(childHardwareId, async (val) => {
+      if (!active || childSessionStoppedRef.current) return;
       const cmd = val.cmd || val.command;
       if (!cmd) return;
 
@@ -1089,7 +1164,7 @@ const AppContent: React.FC = () => {
         stopNativeScreenCapture();
         stopCachedScreenStream();
         setChildScreenStatus('');
-        await stopStreamNode(childHardwareId, 'screen').catch(() => {});
+        await stopStreamNode(childHardwareId, 'screen', () => !active || childSessionStoppedRef.current).catch(() => {});
         showToast('Screen Mirroring stopped');
       } else if (cmd === 'startCamera' || cmd === 'startStream') {
         const requestedFacing =
@@ -1114,14 +1189,14 @@ const AppContent: React.FC = () => {
         cameraStartRequestedRef.current = false;
         stopNativeCameraService();
         setCameraStreamActive(false);
-        await stopStreamNode(childHardwareId, 'camera').catch(() => {});
+        await stopStreamNode(childHardwareId, 'camera', () => !active || childSessionStoppedRef.current).catch(() => {});
         showToast('Live stream stopped');
       } else if (cmd === 'startAudio') {
         setAudioStreamActive(true);
         showToast('Parent started Live Audio stream');
       } else if (cmd === 'stopAudio') {
         setAudioStreamActive(false);
-        await stopStreamNode(childHardwareId, 'audio').catch(() => {});
+        await stopStreamNode(childHardwareId, 'audio', () => !active || childSessionStoppedRef.current).catch(() => {});
         showToast('Live Audio stream stopped');
       } else if (cmd === 'switchCamera') {
         const requestedFacing: 'environment' | 'user' | undefined =
@@ -1153,7 +1228,7 @@ const AppContent: React.FC = () => {
           setCameraStreamActive(true);
         }
       } else if (cmd === 'syncAppUsage') {
-        void syncChildTelemetryRef.current?.(true);
+        void runChildTelemetrySync(true);
         try {
           if ((window as any).KidGuardBridge?.syncAppUsage) {
             (window as any).KidGuardBridge.syncAppUsage(childHardwareId);
@@ -1163,7 +1238,7 @@ const AppContent: React.FC = () => {
         }
         showToast('App usage sync triggered');
       } else if (cmd === 'syncCallLogs') {
-        void syncChildTelemetryRef.current?.(true);
+        void runChildTelemetrySync(true);
         try {
           if ((window as any).KidGuardBridge?.syncCallLogs) {
             (window as any).KidGuardBridge.syncCallLogs(childHardwareId);
@@ -1173,15 +1248,25 @@ const AppContent: React.FC = () => {
         }
         showToast('Call logs sync triggered');
       } else if (cmd === 'syncLocation') {
-        void syncChildTelemetryRef.current?.(true);
+        void runChildTelemetrySync(true);
         showToast('GPS location fix requested');
       }
 
-      await ackCmd(childHardwareId).catch(() => {});
+      if (active && !childSessionStoppedRef.current) {
+        await ackCmd(childHardwareId, () => !active || childSessionStoppedRef.current).catch(() => {});
+      }
+    });
+    const unregisterCleanup = registerChildSessionCleanup(() => {
+      active = false;
+      unsubscribe();
     });
 
-    return () => unsubscribe();
-  }, [childHardwareId, selectedRole, cameraStreamActive, handleSwitchCameraFast, showToast]);
+    return () => {
+      active = false;
+      unregisterCleanup();
+      unsubscribe();
+    };
+  }, [childHardwareId, selectedRole, cameraStreamActive, handleSwitchCameraFast, runChildTelemetrySync, showToast]);
 
   // Hardware Battery API
   useEffect(() => {
@@ -1252,8 +1337,12 @@ const AppContent: React.FC = () => {
             showToast(event.message || 'Native streaming failed');
           }
         });
+        nativeListenerHandlesRef.current.push(cameraStatusListener);
         if (!active) {
           await cameraStatusListener.remove();
+          nativeListenerHandlesRef.current = nativeListenerHandlesRef.current.filter(
+            (handle) => handle !== cameraStatusListener
+          );
           return;
         }
 
@@ -1267,7 +1356,9 @@ const AppContent: React.FC = () => {
         if (!streamingPermission.granted) {
           throw new Error('Camera and microphone permissions are required for native streaming.');
         }
+        if (childSessionStoppedRef.current) return;
         const credentials = await getNativeStreamingCredentials();
+        if (!active || childSessionStoppedRef.current) return;
         const rtcConfiguration = await getPeerConfiguration();
         if (!active) return;
         await NativeScreenCapture.startCameraService({
@@ -1333,6 +1424,9 @@ const AppContent: React.FC = () => {
       }
       if (cameraStatusListener) {
         void cameraStatusListener.remove();
+        nativeListenerHandlesRef.current = nativeListenerHandlesRef.current.filter(
+          (handle) => handle !== cameraStatusListener
+        );
         cameraStatusListener = null;
       }
       cleanupCameraHardware();
@@ -1421,10 +1515,13 @@ const AppContent: React.FC = () => {
             return;
           }
           listenerHandles.push(statusHandle);
+          nativeListenerHandlesRef.current.push(statusHandle);
           if (!active) return;
 
           setChildScreenStatus('Requesting Android screen sharing permission…');
+          if (childSessionStoppedRef.current) return;
           const credentials = await getNativeStreamingCredentials();
+          if (!active || childSessionStoppedRef.current) return;
           const result = await NativeScreenCapture.startCapture({
             ...credentials,
             pairingCode: childHardwareId,
@@ -1453,6 +1550,9 @@ const AppContent: React.FC = () => {
         active = false;
         listenerHandles.forEach((handle) => {
           void handle.remove();
+          nativeListenerHandlesRef.current = nativeListenerHandlesRef.current.filter(
+            (registered) => registered !== handle
+          );
         });
       };
     }
@@ -1484,10 +1584,14 @@ const AppContent: React.FC = () => {
         screenStreamRef.current = streamToUse;
       }
 
-      if (!active || !streamToUse) return;
+      if (!active || childSessionStoppedRef.current || !streamToUse) {
+        streamToUse?.getTracks().forEach((track) => track.stop());
+        return;
+      }
 
       const session = await startChildScreenShareSession(childHardwareId, {
         existingStream: streamToUse,
+        isCancelled: () => !active || childSessionStoppedRef.current,
         onStream: () => {},
         onStatusChange: (status) => {
           if (active) setChildScreenStatus(status);
@@ -1526,8 +1630,10 @@ const AppContent: React.FC = () => {
   useEffect(() => {
     if (selectedRole !== 'child' || !('geolocation' in navigator)) return;
 
+    let active = true;
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
+        if (!active || childSessionStoppedRef.current) return;
         const lat = Number(pos.coords.latitude.toFixed(6));
         const lon = Number(pos.coords.longitude.toFixed(6));
         const acc = Math.round(pos.coords.accuracy || 5);
@@ -1559,7 +1665,15 @@ const AppContent: React.FC = () => {
       { enableHighAccuracy: true, timeout: 15000, maximumAge: 5000 }
     );
 
-    return () => navigator.geolocation.clearWatch(watchId);
+    const stopWatching = () => {
+      active = false;
+      navigator.geolocation.clearWatch(watchId);
+    };
+    const unregisterCleanup = registerChildSessionCleanup(stopWatching);
+    return () => {
+      unregisterCleanup();
+      stopWatching();
+    };
   }, [selectedRole, childHardwareId]);
 
   // ----------------------------------------------------
@@ -1615,24 +1729,27 @@ const AppContent: React.FC = () => {
   };
 
   const handleSignOut = async () => {
-    cleanupAudioWebRTC();
-    stopNativeCameraService();
-    stopNativeHeartbeatService();
-    screenCaptureDesiredRef.current = false;
-    stopNativeScreenCapture();
-    cleanupCameraHardware();
-    stopCachedScreenStream();
-    setScreenMirrorActive(false);
+    let teardownError: unknown;
+    try {
+      await stopAllChildMonitoringAndStreams({
+        markOfflineInRtdb: true,
+        clearSession: true,
+      });
+    } catch (error) {
+      teardownError = error;
+      console.error('[KidGuard] Child session teardown before sign-out failed:', error);
+    }
     await fbSignOut();
     setCurrentUser(null);
     setIsAuthenticated(false);
     setSelectedRole(null);
     hasAutoOpenedAddModalRef.current = false;
     hasPushedActiveRef.current = false;
-    showToast('Signed Out');
+    showToast(teardownError ? 'Signed out, but cleanup reported an error.' : 'Signed Out');
   };
 
   const handleSelectRole = (role: AppRole) => {
+    if (role === 'child') childSessionStoppedRef.current = false;
     setSelectedRole(role);
     if (rememberRole && role) {
       localStorage.setItem('kidguard_device_role', role);
@@ -1641,11 +1758,13 @@ const AppContent: React.FC = () => {
   };
 
   const handleSwitchRole = () => {
+    childSessionStoppedRef.current = true;
     cleanupAudioWebRTC();
-    stopNativeCameraService();
-    stopNativeHeartbeatService();
+    void stopNativeChildServices().catch((error) => {
+      console.error('[KidGuard] Failed to stop native child services:', error);
+      showToast('Unable to stop native child services.');
+    });
     screenCaptureDesiredRef.current = false;
-    stopNativeScreenCapture();
     cleanupCameraHardware();
     stopCachedScreenStream();
     setAudioStreamActive(false);

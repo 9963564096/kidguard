@@ -314,6 +314,7 @@ public class CameraForegroundService extends Service {
     }
 
     private synchronized void startStreaming(Intent intent) {
+        if (stopped) return;
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 if (!"screen".equals(mode) &&
@@ -371,11 +372,14 @@ public class CameraForegroundService extends Service {
             initialState.put("status", "active");
             initialState.put("mode", mode);
             initialState.put("startedAt", System.currentTimeMillis());
+            if (stopped) return;
             database.patch(streamPath(), initialState);
+            if (stopped) return;
             sendStatus("started", null);
 
             peerConnection.createOffer(new SdpObserver() {
                 @Override public void onCreateSuccess(SessionDescription offer) {
+                    if (stopped) return;
                     peerConnection.setLocalDescription(new SdpObserver() {
                         @Override public void onCreateSuccess(SessionDescription sdp) {}
                         @Override public void onSetSuccess() {
@@ -486,6 +490,7 @@ public class CameraForegroundService extends Service {
     }
 
     private void publishOffer(SessionDescription offer) {
+        if (stopped || database == null) return;
         try {
             JSONObject payload = new JSONObject();
             payload.put("type", offer.type.canonicalForm());
@@ -694,13 +699,17 @@ public class CameraForegroundService extends Service {
     }
 
     private synchronized void stopStreaming(String finalStatus) {
+        stopStreaming(finalStatus, true);
+    }
+
+    private synchronized void stopStreaming(String finalStatus, boolean publishStopState) {
         if (stopped) return;
         stopped = true;
         starting = false;
         clearRestartConfiguration();
         if (signalingPoll != null) mainHandler.removeCallbacks(signalingPoll);
         try {
-            if (database != null && code != null && mode != null) {
+            if (publishStopState && database != null && code != null && mode != null) {
                 JSONObject status = new JSONObject();
                 status.put("status", finalStatus);
                 status.put("stoppedAt", System.currentTimeMillis());
@@ -735,6 +744,9 @@ public class CameraForegroundService extends Service {
         if (audioSource != null) { audioSource.dispose(); audioSource = null; }
         if (textureHelper != null) { textureHelper.dispose(); textureHelper = null; }
         if (eglBase != null) { eglBase.release(); eglBase = null; }
+        if (!publishStopState && database != null) {
+            database.clearCredentials();
+        }
         stopForeground(true);
         sendStatus(finalStatus, null);
         stopSelf();
@@ -790,7 +802,7 @@ public class CameraForegroundService extends Service {
 
     @Override
     public void onDestroy() {
-        if (!stopped) stopStreaming("stopped");
+        if (!stopped) stopStreaming("stopped", false);
         signalingExecutor.shutdown();
         if (factory != null) {
             factory.dispose();

@@ -261,6 +261,7 @@ public class MediaProjectionForegroundService extends Service {
         try {
             rtdbExecutor.execute(() -> {
                 try {
+                    if (stopping) return;
                     JSONObject payload = new JSONObject();
                     payload.put("frame", "data:image/jpeg;base64," + jpeg);
                     payload.put("timestamp", timestamp);
@@ -297,11 +298,15 @@ public class MediaProjectionForegroundService extends Service {
     }
 
     private void stopCapture(boolean stopProjection) {
+        stopCapture(stopProjection, true);
+    }
+
+    private void stopCapture(boolean stopProjection, boolean publishStopState) {
         if (stopping) return;
         stopping = true;
         captureActive = false;
         activePairingCode = null;
-        if (database != null && pairingCode != null) {
+        if (publishStopState && database != null && pairingCode != null) {
             try {
                 JSONObject payload = new JSONObject();
                 payload.put("status", "stopped");
@@ -321,6 +326,8 @@ public class MediaProjectionForegroundService extends Service {
             } catch (Exception error) {
                 Log.e(TAG, "Failed to prepare screen stop state.", error);
             }
+        } else if (database != null) {
+            database.clearCredentials();
         }
         if (virtualDisplay != null) {
             virtualDisplay.release();
@@ -409,7 +416,7 @@ public class MediaProjectionForegroundService extends Service {
         activePairingCode = null;
         if (mediaProjection != null || imageReader != null) {
             sendStatus("stopped", null);
-            stopCapture(true);
+            stopCapture(true, false);
         }
         rtdbExecutor.shutdown();
         super.onDestroy();

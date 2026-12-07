@@ -1,5 +1,6 @@
 import { update, onValue } from "firebase/database";
 import { norm, pathRef } from "./rtdb";
+import { registerChildSessionCleanup } from "./firebase";
 
 const KEY = (c: string) => `kg_notif_${c}`;
 
@@ -29,9 +30,14 @@ export const pushNotif = (
   update(pathRef(c, `notifications/${id}`), item).catch(() => {});
 };
 
-export const watchNotifs = (code: string, cb: (list: any[]) => void) =>
-  norm(code)
-    ? onValue(pathRef(code, "notifications"), (s) =>
-        cb(Array.isArray(s.val()) ? s.val() : Object.values(s.val() || {}))
-      )
-    : () => {};
+export const watchNotifs = (code: string, cb: (list: any[]) => void) => {
+  if (!norm(code)) return () => {};
+  const unsubscribe = onValue(pathRef(code, "notifications"), (s) =>
+    cb(Array.isArray(s.val()) ? s.val() : Object.values(s.val() || {}))
+  );
+  const unregisterCleanup = registerChildSessionCleanup(() => unsubscribe());
+  return () => {
+    unregisterCleanup();
+    unsubscribe();
+  };
+};

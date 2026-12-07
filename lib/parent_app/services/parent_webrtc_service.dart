@@ -20,6 +20,8 @@ class ParentWebRtcService {
   Timer? _cameraSignalingTimer;
   Timer? _screenSignalingTimer;
   Timer? _audioSignalingTimer;
+  Timer? _cameraStreamTimeout;
+  Timer? _screenStreamTimeout;
 
   bool _isCameraConnecting = false;
   bool _isCameraConnected = false;
@@ -99,6 +101,8 @@ class ParentWebRtcService {
       // Handle incoming remote video track from child device
       _cameraPeerConnection!.onTrack = (RTCTrackEvent event) {
         if (event.streams.isNotEmpty) {
+          _cameraStreamTimeout?.cancel();
+          _cameraStreamTimeout = null;
           cameraRenderer.srcObject = event.streams[0];
           _isCameraConnected = true;
           _isCameraConnecting = false;
@@ -193,6 +197,8 @@ class ParentWebRtcService {
 
       // Start polling for Child's SDP answer & ICE candidates
       _startCameraAnswerListener(cleanCode);
+      _cameraStreamTimeout?.cancel();
+      _cameraStreamTimeout = Timer(const Duration(seconds: 12), _expireCameraStream);
       return true;
     } catch (e) {
       _isCameraConnecting = false;
@@ -273,6 +279,8 @@ class ParentWebRtcService {
 
   /// Stops camera stream and cleans up WebRTC peer connection
   Future<void> stopCameraStream(String pairingCode) async {
+    _cameraStreamTimeout?.cancel();
+    _cameraStreamTimeout = null;
     _cameraSignalingTimer?.cancel();
     _cameraSignalingTimer = null;
     _isCameraConnecting = false;
@@ -332,6 +340,8 @@ class ParentWebRtcService {
 
       _screenPeerConnection!.onTrack = (RTCTrackEvent event) {
         if (event.streams.isNotEmpty) {
+          _screenStreamTimeout?.cancel();
+          _screenStreamTimeout = null;
           screenRenderer.srcObject = event.streams[0];
           _isScreenConnected = true;
           _isScreenConnecting = false;
@@ -413,6 +423,8 @@ class ParentWebRtcService {
       );
 
       _startScreenAnswerListener(cleanDeviceId);
+      _screenStreamTimeout?.cancel();
+      _screenStreamTimeout = Timer(const Duration(seconds: 12), _expireScreenStream);
       return true;
     } catch (e) {
       _isScreenConnecting = false;
@@ -469,6 +481,8 @@ class ParentWebRtcService {
 
   /// Stops screen mirror session
   Future<void> stopScreenMirror(String deviceId) async {
+    _screenStreamTimeout?.cancel();
+    _screenStreamTimeout = null;
     _screenSignalingTimer?.cancel();
     _screenSignalingTimer = null;
     _isScreenConnecting = false;
@@ -640,6 +654,8 @@ class ParentWebRtcService {
   }
 
   void dispose() {
+    _cameraStreamTimeout?.cancel();
+    _screenStreamTimeout?.cancel();
     _cameraSignalingTimer?.cancel();
     _screenSignalingTimer?.cancel();
     _audioSignalingTimer?.cancel();
@@ -648,5 +664,39 @@ class ParentWebRtcService {
     _audioPeerConnection?.dispose();
     cameraRenderer.dispose();
     screenRenderer.dispose();
+  }
+
+  void _expireCameraStream() {
+    _cameraStreamTimeout = null;
+    if (cameraRenderer.srcObject != null) return;
+    _cameraSignalingTimer?.cancel();
+    _cameraSignalingTimer = null;
+    final peer = _cameraPeerConnection;
+    _cameraPeerConnection = null;
+    if (peer != null) {
+      unawaited(peer.close().then((_) => peer.dispose()));
+    }
+    _isCameraConnecting = false;
+    _isCameraConnected = false;
+    cameraRenderer.srcObject = null;
+    onStatusUpdate?.call('Child camera offline or no fresh stream. Retry or close.');
+    onStreamStateChanged?.call();
+  }
+
+  void _expireScreenStream() {
+    _screenStreamTimeout = null;
+    if (screenRenderer.srcObject != null) return;
+    _screenSignalingTimer?.cancel();
+    _screenSignalingTimer = null;
+    final peer = _screenPeerConnection;
+    _screenPeerConnection = null;
+    if (peer != null) {
+      unawaited(peer.close().then((_) => peer.dispose()));
+    }
+    _isScreenConnecting = false;
+    _isScreenConnected = false;
+    screenRenderer.srcObject = null;
+    onStatusUpdate?.call('Child screen offline or no fresh stream. Retry or close.');
+    onStreamStateChanged?.call();
   }
 }

@@ -145,11 +145,6 @@ class ParentViewModel extends ChangeNotifier {
       final payload = <String, dynamic>{
         'status': 'paired',
         'pairedAt': now,
-        'presence': {
-          'online': true,
-          'lastSeen': now,
-          'heartbeatAt': now,
-        },
       };
 
       if (customLabel != null && customLabel.trim().isNotEmpty) {
@@ -216,12 +211,21 @@ class ParentViewModel extends ChangeNotifier {
       for (int i = 0; i < _devices.length; i++) {
         final dev = _devices[i];
         try {
-          final data = await _rtdbClient.getPath('devices/${dev.pairingCode}');
+          final telemetryKey = dev.deviceId.isNotEmpty ? dev.deviceId : dev.pairingCode;
+          final data = await _rtdbClient.getPath('devices/$telemetryKey');
           if (data is Map<String, dynamic>) {
-            final updated = ChildDevice.fromMap(dev.pairingCode, data);
+            final updated = ChildDevice.fromMap(telemetryKey, data);
             _devices[i] = updated;
             if (_selectedDevice?.pairingCode == dev.pairingCode) {
               _selectedDevice = updated;
+            }
+            if (dev.isOnline && !updated.isOnline) {
+              _statusMessage = 'Child device offline or heartbeat stale; active streams disconnected.';
+              unawaited(Future.wait([
+                _webRtcService.stopCameraStream(dev.pairingCode),
+                _webRtcService.stopScreenMirror(dev.deviceId),
+                _webRtcService.stopAudioStream(dev.pairingCode),
+              ]).then((_) {}));
             }
             hasChanges = true;
           }
@@ -238,10 +242,14 @@ class ParentViewModel extends ChangeNotifier {
   Future<void> refreshSelectedDevice() async {
     if (_selectedDevice == null) return;
     try {
-      final data = await _rtdbClient.getPath('devices/${_selectedDevice!.pairingCode}');
+      final selected = _selectedDevice!;
+      final telemetryKey = selected.deviceId.isNotEmpty
+          ? selected.deviceId
+          : selected.pairingCode;
+      final data = await _rtdbClient.getPath('devices/$telemetryKey');
       if (data is Map<String, dynamic>) {
-        final updated = ChildDevice.fromMap(_selectedDevice!.pairingCode, data);
-        final idx = _devices.indexWhere((d) => d.pairingCode == _selectedDevice!.pairingCode);
+        final updated = ChildDevice.fromMap(telemetryKey, data);
+        final idx = _devices.indexWhere((d) => d.pairingCode == selected.pairingCode);
         if (idx >= 0) _devices[idx] = updated;
         _selectedDevice = updated;
         notifyListeners();
@@ -275,6 +283,11 @@ class ParentViewModel extends ChangeNotifier {
 
   /// Starts real WebRTC remote camera feed
   Future<bool> startCameraStream(String pairingCode) async {
+    if (!await _isDeviceFreshlyOnline(pairingCode)) {
+      _statusMessage = 'Child device offline or heartbeat stale. Retry after it reconnects.';
+      notifyListeners();
+      return false;
+    }
     return await _webRtcService.startCameraStream(pairingCode: pairingCode);
   }
 
@@ -290,6 +303,11 @@ class ParentViewModel extends ChangeNotifier {
 
   /// Starts real WebRTC screen mirror
   Future<bool> startScreenMirror(String deviceId) async {
+    if (!await _isDeviceFreshlyOnline(deviceId)) {
+      _statusMessage = 'Child device offline or heartbeat stale. Retry after it reconnects.';
+      notifyListeners();
+      return false;
+    }
     return await _webRtcService.startScreenMirror(deviceId: deviceId);
   }
 
@@ -300,7 +318,34 @@ class ParentViewModel extends ChangeNotifier {
 
   /// Starts real one-way remote audio
   Future<bool> startAudioStream(String pairingCode) async {
+    if (!await _isDeviceFreshlyOnline(pairingCode)) {
+      _statusMessage = 'Child device offline or heartbeat stale. Retry after it reconnects.';
+      notifyListeners();
+      return false;
+    }
     return await _webRtcService.startAudioStream(pairingCode: pairingCode);
+  }
+
+  Future<bool> _isDeviceFreshlyOnline(String id) async {
+    final normalizedId = id.trim();
+    ChildDevice? knownDevice;
+    for (final device in _devices) {
+      if (device.pairingCode == normalizedId || device.deviceId == normalizedId) {
+        knownDevice = device;
+        break;
+      }
+    }
+    final candidates = <String>{
+      if (knownDevice?.deviceId.isNotEmpty == true) knownDevice!.deviceId,
+      normalizedId,
+    };
+    for (final candidate in candidates) {
+      final data = await _rtdbClient.getPath('devices/$candidate');
+      if (data is Map<String, dynamic>) {
+        return ChildDevice.fromMap(candidate, data).isOnline;
+      }
+    }
+    return false;
   }
 
   /// Stops one-way audio

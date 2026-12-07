@@ -205,8 +205,29 @@ public class NativeScreenCapturePlugin extends Plugin {
 
     @PluginMethod
     public void stopHeartbeatService(PluginCall call) {
-        getContext().stopService(new Intent(getContext(), HeartbeatForegroundService.class));
+        stopAllChildServices();
         call.resolve();
+    }
+
+    @PluginMethod
+    public void stopAllChildServices(PluginCall call) {
+        stopAllChildServices();
+        call.resolve();
+    }
+
+    private void stopAllChildServices() {
+        Context context = getContext();
+        context.stopService(new Intent(context, CameraForegroundService.class));
+        context.stopService(new Intent(context, MediaProjectionForegroundService.class));
+        context.stopService(new Intent(context, HeartbeatForegroundService.class));
+        Context storageContext = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+            ? context.createDeviceProtectedStorageContext()
+            : context;
+        storageContext.getSharedPreferences("hb", Context.MODE_PRIVATE)
+            .edit()
+            .remove("t")
+            .remove("rt")
+            .apply();
     }
 
     @PluginMethod

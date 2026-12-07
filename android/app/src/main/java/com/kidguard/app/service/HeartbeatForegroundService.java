@@ -149,6 +149,9 @@ public class HeartbeatForegroundService extends Service {
     private void stopServiceCleanly() {
         running = false;
         handler.removeCallbacks(heartbeatLoop);
+        cachedToken = "";
+        tokenExpiresAt = 0;
+        preferences(this).edit().remove("t").remove("rt").apply();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } else {
@@ -237,16 +240,21 @@ public class HeartbeatForegroundService extends Service {
         }
         try {
             io.execute(() -> {
+                if (!running) return;
                 String token = resolveToken(false);
+                if (!running) return;
                 int status = patchHeartbeat(deviceId, token);
                 if (status == 401 || status == 403) {
+                    if (!running) return;
                     token = resolveToken(true);
+                    if (!running) return;
                     status = patchHeartbeat(deviceId, token);
                 }
                 if (status < 200 || status >= 300) {
                     Log.w(TAG, "Heartbeat request failed with HTTP status " + status + ".");
                     return;
                 }
+                if (!running) return;
                 String parentUid = getParentUid(this);
                 if (!parentUid.isEmpty()) {
                     int parentStatus = patchParentPresence(parentUid, deviceId, token);
@@ -455,7 +463,8 @@ public class HeartbeatForegroundService extends Service {
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
         String deviceId = getDeviceId(this);
-        if (!isValidDeviceId(deviceId)) return;
+        if (!isValidDeviceId(deviceId) || getToken(this).isEmpty() ||
+                getRefreshToken(this).isEmpty()) return;
 
         Intent serviceIntent = new Intent(getApplicationContext(), HeartbeatForegroundService.class)
                 .setAction(ACTION_START)

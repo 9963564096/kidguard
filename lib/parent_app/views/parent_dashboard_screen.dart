@@ -660,6 +660,10 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
               Expanded(
                 child: OutlinedButton.icon(
                   onPressed: () async {
+                    if (!device.isOnline) {
+                      await widget.viewModel.refreshSelectedDevice();
+                      return;
+                    }
                     if (webRtc.isCameraConnected || webRtc.isCameraConnecting) {
                       await widget.viewModel.stopCameraStream(device.pairingCode);
                       setState(() => _showCameraView = false);
@@ -709,6 +713,10 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
               Expanded(
                 child: OutlinedButton.icon(
                   onPressed: () async {
+                    if (!device.isOnline) {
+                      await widget.viewModel.refreshSelectedDevice();
+                      return;
+                    }
                     if (webRtc.isScreenConnected || webRtc.isScreenConnecting) {
                       await widget.viewModel.stopScreenMirror(device.deviceId);
                       setState(() => _showScreenView = false);
@@ -755,6 +763,48 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
             ],
           ),
 
+          if (!device.isOnline) ...[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFF7ED),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFFED7AA)),
+              ),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'Child device offline or heartbeat stale. Live streams are disconnected.',
+                      style: TextStyle(color: Color(0xFF9A3412), fontSize: 11, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: widget.viewModel.refreshSelectedDevice,
+                    child: const Text('Retry'),
+                  ),
+                  TextButton(
+                    onPressed: () async {
+                      await Future.wait([
+                        widget.viewModel.stopCameraStream(device.pairingCode),
+                        widget.viewModel.stopScreenMirror(device.deviceId),
+                        widget.viewModel.stopAudioStream(device.pairingCode),
+                      ]);
+                      if (mounted) {
+                        setState(() {
+                          _showCameraView = false;
+                          _showScreenView = false;
+                        });
+                      }
+                    },
+                    child: const Text('Close'),
+                  ),
+                ],
+              ),
+            ),
+          ],
+
           // Live Camera Stream Video Renderer View
           if (isCamActive) ...[
             const SizedBox(height: 12),
@@ -769,7 +819,15 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
               child: Stack(
                 children: [
                   Positioned.fill(
-                    child: webRtc.isCameraConnected
+                    child: !device.isOnline
+                        ? const Center(
+                            child: Text(
+                              'Child device offline or heartbeat stale',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: Colors.white70, fontSize: 12),
+                            ),
+                          )
+                        : webRtc.isCameraConnected
                         ? RTCVideoView(
                             webRtc.cameraRenderer,
                             objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
@@ -867,7 +925,15 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
               child: Stack(
                 children: [
                   Positioned.fill(
-                    child: webRtc.isScreenConnected
+                    child: !device.isOnline
+                        ? const Center(
+                            child: Text(
+                              'Child device offline or heartbeat stale',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: Colors.white70, fontSize: 12),
+                            ),
+                          )
+                        : webRtc.isScreenConnected
                         ? RTCVideoView(
                             webRtc.screenRenderer,
                             objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
@@ -969,6 +1035,10 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
           Expanded(
             child: TextButton.icon(
               onPressed: () async {
+                if (!device.isOnline) {
+                  await widget.viewModel.refreshSelectedDevice();
+                  return;
+                }
                 if (webRtc.isAudioConnected || webRtc.isAudioConnecting) {
                   await widget.viewModel.stopAudioStream(device.pairingCode);
                 } else {

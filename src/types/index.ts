@@ -53,6 +53,7 @@ export type AppUsageItem = AppUsageEntry;
 export interface DeviceTelemetryData {
   pairingCode: string;
   status: string;
+  online?: boolean;
   isOnline: boolean;
   location: LocationData | null;
   callLogs: CallLogItem[];
@@ -74,6 +75,7 @@ export interface ParentChildDevice {
   timestamp: string;
   deviceId?: string;
   childUid?: string;
+  online?: boolean;
   isOnline: boolean;
   lastHeartbeat?: string | number | Date;
   lastSeen?: string | number | Date;

@@ -56,6 +56,7 @@ interface NativeScreenCapturePlugin {
   requestStreamingPermissions(): Promise<{ granted: boolean }>;
   startHeartbeatService(options: NativeHeartbeatOptions): Promise<void>;
   stopHeartbeatService(): Promise<void>;
+  stopAllChildServices(): Promise<void>;
   startCameraService(options: NativeStreamingOptions): Promise<void>;
   stopCameraService(): Promise<void>;
   switchCamera(options: NativeSwitchCameraOptions): Promise<void>;

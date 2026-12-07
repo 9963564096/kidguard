@@ -61,6 +61,107 @@ export { detectDeviceName, syncDeviceName } from "./deviceName";
 
 export const database = db;
 
+export interface ChildSessionTeardownOptions {
+  markOfflineInRtdb: boolean;
+  clearSession: boolean;
+}
+
+interface ChildPresenceContext {
+  deviceId: string;
+  parentUid?: string;
+}
+
+const childSessionCleanups = new Set<
+  (options: ChildSessionTeardownOptions) => void | Promise<void>
+>();
+let childPresenceContext: ChildPresenceContext | null = null;
+let childTeardownPromise: Promise<void> | null = null;
+
+export const registerChildSessionCleanup = (
+  cleanup: (options: ChildSessionTeardownOptions) => void | Promise<void>
+) => {
+  childSessionCleanups.add(cleanup);
+  return () => {
+    childSessionCleanups.delete(cleanup);
+  };
+};
+
+export const setChildPresenceContext = (context: ChildPresenceContext | null) => {
+  childPresenceContext = context;
+};
+
+export const stopAllChildMonitoringAndStreams = (
+  options: ChildSessionTeardownOptions
+): Promise<void> => {
+  if (childTeardownPromise) return childTeardownPromise;
+
+  const context = childPresenceContext;
+  const cleanups = Array.from(childSessionCleanups);
+  childSessionCleanups.clear();
+  childPresenceContext = null;
+  const cleanupTasks = cleanups.map((cleanup) => {
+    try {
+      return Promise.resolve(cleanup(options));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  });
+
+  childTeardownPromise = (async () => {
+    if (options.clearSession && typeof localStorage !== "undefined") {
+      localStorage.removeItem("kidguard_user");
+    }
+
+    const cleanupResults = await Promise.allSettled(cleanupTasks);
+    const cleanupFailure = cleanupResults.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected"
+    );
+
+    let presenceFailure: unknown;
+    if (options.markOfflineInRtdb && context?.deviceId && auth.currentUser) {
+      const deviceId = norm(context.deviceId);
+      try {
+        const deviceSnap = await get(pathRef(deviceId));
+        if (auth.currentUser) {
+          const device = deviceSnap.val() || {};
+          const lastHeartbeat =
+            device.lastHeartbeat ?? device.presence?.heartbeatAt ?? 0;
+          const now = Date.now();
+          const offlineRecord = sanitizeForRTDB({
+            online: false,
+            isOnline: false,
+            lastSeen: now,
+            presence: { online: false, lastSeen: now, heartbeatAt: lastHeartbeat },
+          });
+          const updates: Record<string, unknown> = {
+            [`devices/${deviceId}`]: offlineRecord,
+          };
+          const parentUid = context.parentUid || device.parentUid;
+          if (typeof parentUid === "string" && parentUid) {
+            updates[`parents/${parentUid}/children/${deviceId}`] = offlineRecord;
+          }
+          await update(ref(db), updates);
+        }
+      } catch (error) {
+        console.error("Child presence could not be marked offline before sign-out:", error);
+        presenceFailure = error;
+      }
+    }
+
+    cleanupResults.forEach((result) => {
+      if (result.status === "rejected") {
+        console.error("Child session teardown failed:", result.reason);
+      }
+    });
+    if (presenceFailure) throw presenceFailure;
+    if (cleanupFailure) throw cleanupFailure.reason;
+  })().finally(() => {
+    childTeardownPromise = null;
+  });
+
+  return childTeardownPromise;
+};
+
 export const getNativeStreamingCredentials = async () => {
   const user = await ensureAuthenticatedUser();
   const serializedUser: unknown = user.toJSON();
@@ -99,9 +200,16 @@ const subscribeAfterAuthentication = (subscribe: () => () => void) => {
   void ensureAuthenticatedUser().then(() => {
     if (!cancelled) unsubscribe = subscribe();
   }).catch((error) => console.error("Firebase authentication failed before RTDB subscription:", error));
+  const unregisterCleanup = registerChildSessionCleanup(() => {
+    cancelled = true;
+    unsubscribe?.();
+    unsubscribe = undefined;
+  });
   return () => {
     cancelled = true;
     unsubscribe?.();
+    unsubscribe = undefined;
+    unregisterCleanup();
   };
 };
 
@@ -210,7 +318,8 @@ export const getOrCreateChildPairingCode = async (
     [`devices/${code}/childId`]: `child_${code}`,
     [`devices/${code}/pairingCode`]: code,
     [`devices/${code}/deviceModelName`]: modelName,
-    [`devices/${code}/online`]: true,
+    [`devices/${code}/online`]: false,
+    [`devices/${code}/isOnline`]: false,
     [`devices/${code}/ts`]: now,
     [`devices/${code}/lastSeen`]: new Date(now).toISOString(),
   });
@@ -228,7 +337,6 @@ const ensureStableDeviceRecord = async (
     get(pathRef(code)),
     get(pathRef(deviceId)),
   ]);
-  const now = Date.now();
   const record = {
     ...(legacySnap.val() || {}),
     ...(stableSnap.val() || {}),
@@ -237,7 +345,6 @@ const ensureStableDeviceRecord = async (
     childId: deviceId,
     pairingCode: code,
     deviceModelName: modelName,
-    ts: now,
   };
   await update(pathRef(deviceId), record);
 };
@@ -303,7 +410,7 @@ export const pairChildDevice = async (parentUid: string, code: string, customMod
       throw new Error(`The ${recordName} is already bound to another child account. Use the child account that created this pairing code.`);
     }
   }
-  const deviceRecord = {
+  const mergedDeviceRecord = {
     ...(legacySnap.val() || {}),
     ...(stableSnap.val() || {}),
     ...(childSnap.val() || {}),
@@ -315,12 +422,24 @@ export const pairChildDevice = async (parentUid: string, code: string, customMod
     deviceModelName,
     status: "paired",
     isPaired: true,
-    online: true,
-    isOnline: true,
-    lastSeen: now,
-    lastHeartbeat: now,
-    ts: now,
-    timestamp: new Date(now).toISOString(),
+  };
+  const online = isDeviceLive(mergedDeviceRecord);
+  const heartbeatAt =
+    mergedDeviceRecord.lastHeartbeat ??
+    mergedDeviceRecord.presence?.heartbeatAt ??
+    0;
+  const deviceRecord = {
+    ...mergedDeviceRecord,
+    online,
+    isOnline: online,
+    lastSeen: mergedDeviceRecord.lastSeen ?? now,
+    presence: {
+      ...(mergedDeviceRecord.presence || {}),
+      online,
+      heartbeatAt,
+      lastSeen: mergedDeviceRecord.presence?.lastSeen ?? mergedDeviceRecord.lastSeen ?? now,
+    },
+    ts: mergedDeviceRecord.ts ?? now,
   };
   await update(ref(db), sanitizeForRTDB({
     [`parents/${parentUid}/children/${deviceId}`]: deviceRecord,

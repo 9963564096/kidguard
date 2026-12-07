@@ -80,8 +80,8 @@ export const claimCode = async (code: string, parentUid: string) => {
     throw new Error("This device is already bound to another parent.");
   }
   const snap = await get(pathRef(c));
-  const data = { ...(snap.val() || {}), code: c, parentUid: user.uid, online: true, ts: Date.now() };
-  await update(pathRef(c), { code: c, online: true, ts: data.ts });
+  const data = { ...(snap.val() || {}), code: c, parentUid: user.uid };
+  await update(pathRef(c), { code: c, parentUid: user.uid });
   return data;
 };
 
@@ -92,38 +92,54 @@ export const startHeartbeat = (deviceId: string) => {
   let intervalId: number | undefined;
   let onRefs: ReturnType<typeof pathRef>[] = [];
   let registeredParentUid = "";
+  let inFlightBeat: Promise<void> | null = null;
+  let disconnectSetupPromise = Promise.resolve();
   void ensureAuthenticatedUser().then(() => {
     if (cancelled) return;
     const presenceRef = pathRef(id, "presence/online");
     const onlineRef = pathRef(id, "online");
     onRefs = [presenceRef, onlineRef];
-    onRefs.forEach((heartbeatRef) =>
-      onDisconnect(heartbeatRef).set(false).catch((error) => console.error("RTDB disconnect setup failed:", error))
-    );
+    const registerDisconnect = (heartbeatRef: ReturnType<typeof pathRef>) => {
+      disconnectSetupPromise = Promise.all([
+        disconnectSetupPromise,
+        onDisconnect(heartbeatRef).set(false).catch((error) =>
+          console.error("RTDB disconnect setup failed:", error)
+        ),
+      ]).then(() => {});
+    };
+    onRefs.forEach(registerDisconnect);
     const beat = async () => {
+      if (cancelled) return;
       const now = Date.now();
-      await update(pathRef(id), {
-        online: true,
-        isOnline: true,
-        ts: now,
-        lastHeartbeat: now,
-        presence: { online: true, heartbeatAt: now, lastSeen: now },
-      }).catch((error) => console.error("RTDB heartbeat failed:", error));
+      try {
+        await update(pathRef(id), {
+          online: true,
+          isOnline: true,
+          ts: now,
+          lastHeartbeat: now,
+          presence: { online: true, heartbeatAt: now, lastSeen: now },
+        });
+      } catch (error) {
+        console.error("RTDB heartbeat failed:", error);
+        return;
+      }
+      if (cancelled) return;
       try {
         const deviceSnap = await get(pathRef(id));
+        if (cancelled) return;
         const parentUid = deviceSnap.child("parentUid").val();
         if (!parentUid) return;
         const childRef = ref(db, `parents/${parentUid}/children/${id}`);
         const childPresenceRef = ref(db, `parents/${parentUid}/children/${id}/presence/online`);
         if (registeredParentUid !== parentUid) {
           const childOnlineRef = ref(db, `parents/${parentUid}/children/${id}/online`);
-          await Promise.all([
-            onDisconnect(childPresenceRef).set(false),
-            onDisconnect(childOnlineRef).set(false),
-          ]);
           onRefs.push(childPresenceRef, childOnlineRef);
+          registerDisconnect(childPresenceRef);
+          registerDisconnect(childOnlineRef);
           registeredParentUid = parentUid;
         }
+        await disconnectSetupPromise;
+        if (cancelled) return;
         await update(childRef, {
           online: true,
           isOnline: true,
@@ -136,23 +152,48 @@ export const startHeartbeat = (deviceId: string) => {
         console.error("RTDB parent heartbeat failed:", error);
       }
     };
-    void beat();
-    intervalId = window.setInterval(() => void beat(), 20000);
+    const runBeat = () => {
+      if (cancelled || inFlightBeat) return;
+      inFlightBeat = beat().finally(() => {
+        inFlightBeat = null;
+      });
+    };
+    runBeat();
+    intervalId = window.setInterval(runBeat, 20000);
   }).catch((error) => console.error("Firebase authentication failed before heartbeat:", error));
-  return () => {
+  return async () => {
+    if (cancelled) {
+      await inFlightBeat;
+      return;
+    }
     cancelled = true;
     if (intervalId !== undefined) window.clearInterval(intervalId);
-    onRefs.forEach((heartbeatRef) =>
-      set(heartbeatRef, false).catch((error) => console.error("RTDB heartbeat cleanup failed:", error))
-    );
+    await inFlightBeat;
+    await disconnectSetupPromise;
+    if (auth.currentUser) {
+      await Promise.all(onRefs.map((heartbeatRef) =>
+        onDisconnect(heartbeatRef).cancel().catch((error) => {
+          console.error("RTDB disconnect cleanup failed:", error);
+        })
+      ));
+    }
+    onRefs = [];
   };
 };
 
 // ---------------- GENERIC PUSH & WATCH ----------------
-export const pushData = (code: string, sub: string, data: any) => {
+export const pushData = (
+  code: string,
+  sub: string,
+  data: any,
+  isCancelled: () => boolean = () => false
+) => {
   const c = norm(code);
-  if (!c) return Promise.resolve();
-  return ensureAuthenticatedUser().then(() => update(pathRef(c, sub), { ...clean(data), ts: Date.now() }));
+  if (!c || isCancelled()) return Promise.resolve();
+  return ensureAuthenticatedUser().then(() => {
+    if (isCancelled()) return;
+    return update(pathRef(c, sub), { ...clean(data), ts: Date.now() });
+  });
 };
 
 export const watchData = (code: string, sub: string, cb: (val: any) => void) => {
@@ -170,17 +211,50 @@ export const watchData = (code: string, sub: string, cb: (val: any) => void) => 
   };
 };
 
-export const isDeviceLive = (dev: any, maxAgeMs = 45000) =>
-  Boolean(dev?.online && (!dev?.ts || Date.now() - Number(dev.ts) < maxAgeMs));
+const timestampMillis = (value: unknown): number | null => {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value < 1_000_000_000_000 ? value * 1000 : value;
+  }
+  if (typeof value !== "string" || !value.trim()) return null;
+  const numeric = Number(value);
+  if (Number.isFinite(numeric)) {
+    return numeric < 1_000_000_000_000 ? numeric * 1000 : numeric;
+  }
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+};
+
+export const isDeviceLive = (dev: any, maxAgeMs = 45000) => {
+  if (!dev || dev.online !== true) return false;
+  const heartbeatAt = [
+    dev.lastHeartbeat,
+    dev.presence?.heartbeatAt,
+    dev.ts,
+    dev.presence?.lastSeen,
+    dev.lastSeen,
+    dev.timestamp,
+  ]
+    .map(timestampMillis)
+    .filter((timestamp): timestamp is number => timestamp !== null)
+    .reduce<number | null>((latest, timestamp) => latest === null ? timestamp : Math.max(latest, timestamp), null);
+  if (heartbeatAt === null) return false;
+  const age = Date.now() - heartbeatAt;
+  return age >= -5000 && age <= maxAgeMs;
+};
 
 // ---------------- REMOTE COMMANDS ----------------
-export const sendCmd = (code: string, cmd: string, extra: Record<string, any> = {}) =>
+export const sendCmd = (
+  code: string,
+  cmd: string,
+  extra: Record<string, any> = {},
+  isCancelled: () => boolean = () => false
+) =>
   pushData(code, "control", {
     cmd,
     id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     ack: false,
     ...extra,
-  });
+  }, isCancelled);
 
 export const watchCmd = (code: string, cb: (cmd: any) => void) => {
   let lastId = "";
@@ -194,14 +268,22 @@ export const watchCmd = (code: string, cb: (cmd: any) => void) => {
   });
 };
 
-export const ackCmd = async (code: string) => {
+export const ackCmd = async (code: string, isCancelled: () => boolean = () => false) => {
+  if (isCancelled()) return;
   await ensureAuthenticatedUser();
+  if (isCancelled()) return;
   return update(pathRef(code, "control"), { ack: true, ackAt: Date.now() });
 };
 
 // ---------------- WEBRTC SIGNALING ----------------
-export const startStreamNode = async (code: string, mode: StreamMode) => {
+export const startStreamNode = async (
+  code: string,
+  mode: StreamMode,
+  isCancelled: () => boolean = () => false
+) => {
+  if (isCancelled()) return;
   await ensureAuthenticatedUser();
+  if (isCancelled()) return;
   const now = Date.now();
   return update(pathRef(code, streamChannel(mode)), {
     mode,
@@ -223,8 +305,16 @@ export const updateStreamStatus = async (code: string, mode: StreamMode, status:
   });
 };
 
-export const sendSDP = async (code: string, mode: StreamMode, type: "offer" | "answer", sdp: RTCSessionDescriptionInit) => {
+export const sendSDP = async (
+  code: string,
+  mode: StreamMode,
+  type: "offer" | "answer",
+  sdp: RTCSessionDescriptionInit,
+  isCancelled: () => boolean = () => false
+) => {
+  if (isCancelled()) return;
   await ensureAuthenticatedUser();
+  if (isCancelled()) return;
   return set(pathRef(code, `${streamChannel(mode)}/${type}`), clean({ type: sdp.type, sdp: sdp.sdp }));
 };
 
@@ -242,12 +332,16 @@ export const addIce = (
   code: string,
   mode: StreamMode,
   side: "childCandidates" | "parentCandidates",
-  candidate: RTCIceCandidateInit
+  candidate: RTCIceCandidateInit,
+  isCancelled: () => boolean = () => false
 ) => {
   const c = norm(code);
-  if (!c || !candidate) return Promise.resolve();
+  if (!c || !candidate || isCancelled()) return Promise.resolve();
   const raw = typeof (candidate as any).toJSON === "function" ? (candidate as any).toJSON() : candidate;
-  return ensureAuthenticatedUser().then(() => push(pathRef(c, `${streamChannel(mode)}/${side}`), clean(raw)));
+  return ensureAuthenticatedUser().then(() => {
+    if (isCancelled()) return;
+    return push(pathRef(c, `${streamChannel(mode)}/${side}`), clean(raw));
+  });
 };
 
 export const watchIce = (
@@ -273,8 +367,14 @@ export const watchIce = (
   };
 };
 
-export const stopStreamNode = async (code: string, mode: StreamMode = "camera") => {
+export const stopStreamNode = async (
+  code: string,
+  mode: StreamMode = "camera",
+  isCancelled: () => boolean = () => false
+) => {
+  if (isCancelled()) return;
   await ensureAuthenticatedUser();
+  if (isCancelled()) return;
   return update(pathRef(code, streamChannel(mode)), {
     status: "stopped",
     updatedAt: Date.now(),
