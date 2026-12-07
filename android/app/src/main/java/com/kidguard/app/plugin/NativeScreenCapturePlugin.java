@@ -125,7 +125,7 @@ public class NativeScreenCapturePlugin extends Plugin {
     @PluginMethod
     public void startCameraService(PluginCall call) {
         if (call.getString("pairingCode") == null ||
-                call.getString("uid") == null ||
+                !isValidFirebaseUid(call.getString("uid")) ||
                 call.getString("apiKey") == null ||
                 call.getString("databaseURL") == null ||
                 call.getString("refreshToken") == null ||
@@ -165,11 +165,13 @@ public class NativeScreenCapturePlugin extends Plugin {
     public void startHeartbeatService(PluginCall call) {
         String pairingCode = call.getString("pairingCode");
         String deviceId = call.getString("deviceId");
+        String uid = call.getString("uid");
         String idToken = call.getString("idToken");
         String refreshToken = call.getString("refreshToken");
         String apiKey = call.getString("apiKey");
         String databaseURL = call.getString("databaseURL");
         if (deviceId == null || !deviceId.trim().matches("[A-Za-z0-9_-]{4,128}") ||
+                !isValidFirebaseUid(uid) ||
                 idToken == null || idToken.trim().isEmpty() ||
                 refreshToken == null || refreshToken.trim().isEmpty() ||
                 apiKey == null || apiKey.trim().isEmpty() ||
@@ -182,6 +184,7 @@ public class NativeScreenCapturePlugin extends Plugin {
         serviceIntent.setAction(HeartbeatForegroundService.ACTION_START);
         putStringExtra(call, serviceIntent, HeartbeatForegroundService.EXTRA_CODE, "pairingCode");
         serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_DEVICE_ID, deviceId.trim());
+        serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_UID, uid.trim());
         String parentUid = call.getString("parentUid");
         serviceIntent.putExtra(
                 HeartbeatForegroundService.EXTRA_PARENT_UID,
@@ -227,7 +230,12 @@ public class NativeScreenCapturePlugin extends Plugin {
             .edit()
             .remove("t")
             .remove("rt")
+            .remove("uid")
             .apply();
+    }
+
+    private static boolean isValidFirebaseUid(String uid) {
+        return uid != null && uid.trim().matches("[A-Za-z0-9_-]{1,128}");
     }
 
     @PluginMethod
@@ -252,8 +260,7 @@ public class NativeScreenCapturePlugin extends Plugin {
     @PluginMethod
     public void startCapture(PluginCall call) {
         String pairingCode = call.getString("pairingCode");
-        if (pairingCode == null ||
-                call.getString("uid") == null ||
+        if (pairingCode == null || !isValidFirebaseUid(call.getString("uid")) ||
                 call.getString("apiKey") == null ||
                 call.getString("databaseURL") == null ||
                 call.getString("refreshToken") == null) {

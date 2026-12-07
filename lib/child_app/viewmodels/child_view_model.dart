@@ -63,6 +63,7 @@ class ChildViewModel extends ChangeNotifier {
   String _batteryStateStr = 'unknown';
   String _deviceModelName = 'Android Device (API 34)';
   String? _stableHardwareId;
+  bool _initializationStarted = false;
 
   ChildViewModel({
     RtdbClientService? rtdbClient,
@@ -115,15 +116,20 @@ class ChildViewModel extends ChangeNotifier {
       notifyListeners();
     };
 
-    _initializeDevice();
   }
 
   /// Sets the authenticated user UID from the auth service to enable account-based linking
   void setAuthenticatedUser(String uid, String email) {
+    if (_initializationStarted) return;
+    final authService = AuthService();
+    if (!authService.isEmailPasswordAuthenticated || authService.currentUserId != uid) {
+      throw StateError('Child setup requires the matching Email & Password account.');
+    }
+    _initializationStarted = true;
     _parentUid = uid;
     _guardianEmail = email;
     _guardianName = "Account Owner";
-    _initializeDevice();
+    unawaited(_initializeDevice());
   }
 
   // Getters
@@ -350,18 +356,53 @@ class ChildViewModel extends ChangeNotifier {
     final childUid = _childUid;
     if (childUid == null) throw StateError('Child Firebase Auth UID is unavailable.');
 
-    for (final deviceKey in {_deviceId, _pairingCode}) {
-      final result = await FirebaseDatabase.instance
-          .ref('devices/$deviceKey/childUid')
-          .runTransaction((currentValue) {
-        if (currentValue == null || currentValue == childUid) {
-          return Transaction.success(childUid);
-        }
-        return Transaction.abort();
-      }, applyLocally: false);
-      if (!result.committed || result.snapshot.value != childUid) {
-        throw StateError('This device identity is already bound to another child account.');
+    final codeBinding = await FirebaseDatabase.instance
+        .ref('devices/$_pairingCode/childUid')
+        .runTransaction((currentValue) {
+      if (currentValue == null || currentValue == childUid) {
+        return Transaction.success(childUid);
       }
+      return Transaction.abort();
+    }, applyLocally: false);
+    if (!codeBinding.committed || codeBinding.snapshot.value != childUid) {
+      throw StateError('This pairing code is already bound to another child account.');
+    }
+
+    final codeRecord = await _rtdbClient.getPath('devices/$_pairingCode');
+    final existingCode = codeRecord is Map
+        ? Map<String, dynamic>.from(codeRecord)
+        : <String, dynamic>{};
+    final codeUpdated = await _rtdbClient.updatePath('devices/$_pairingCode', {
+      ...existingCode,
+      'deviceId': _deviceId,
+      'childId': _childId,
+      'childUid': childUid,
+      'pairingCode': _pairingCode,
+      'deviceModelName': _deviceModelName,
+    });
+    if (!codeUpdated) {
+      throw StateError('Could not bind the pairing code to this Email & Password account.');
+    }
+
+    final stableRecord = await _rtdbClient.getPath('devices/$_deviceId');
+    final existingStable = stableRecord is Map
+        ? Map<String, dynamic>.from(stableRecord)
+        : <String, dynamic>{};
+    if (existingStable['parentUid'] != null &&
+        existingStable['childUid'] != null &&
+        existingStable['childUid'] != childUid) {
+      throw StateError('This stable device is linked to a different child account.');
+    }
+    final stableUpdated = await _rtdbClient.updatePath('devices/$_deviceId', {
+      ...existingStable,
+      'deviceId': _deviceId,
+      'childId': _childId,
+      'childUid': childUid,
+      'pairingCode': _pairingCode,
+      'deviceModelName': _deviceModelName,
+    });
+    if (!stableUpdated) {
+      throw StateError('Could not bind the stable device identity to this Email & Password account.');
     }
   }
 

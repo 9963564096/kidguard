@@ -5,6 +5,8 @@ import {
   auth,
   db,
   ensureAuthenticatedUser,
+  isEmailPasswordUser,
+  waitForAuthInitialization,
   onAuthStateChanged,
   norm,
   pathRef,
@@ -33,6 +35,8 @@ export {
   auth,
   db,
   ensureAuthenticatedUser,
+  isEmailPasswordUser,
+  waitForAuthInitialization,
   onAuthStateChanged,
   sendEmailVerification,
   norm,
@@ -64,6 +68,13 @@ export const database = db;
 export interface ChildSessionTeardownOptions {
   markOfflineInRtdb: boolean;
   clearSession: boolean;
+}
+
+export class ChildPresenceUpdateError extends Error {
+  constructor() {
+    super("Child presence could not be marked offline before sign-out.");
+    this.name = "ChildPresenceUpdateError";
+  }
 }
 
 interface ChildPresenceContext {
@@ -118,29 +129,36 @@ export const stopAllChildMonitoringAndStreams = (
     );
 
     let presenceFailure: unknown;
-    if (options.markOfflineInRtdb && context?.deviceId && auth.currentUser) {
+    const teardownUser = auth.currentUser;
+    if (options.markOfflineInRtdb && context?.deviceId && isEmailPasswordUser(teardownUser)) {
       const deviceId = norm(context.deviceId);
       try {
         const deviceSnap = await get(pathRef(deviceId));
-        if (auth.currentUser) {
+        if (isEmailPasswordUser(auth.currentUser) && auth.currentUser.uid === teardownUser.uid) {
           const device = deviceSnap.val() || {};
           const lastHeartbeat =
             device.lastHeartbeat ?? device.presence?.heartbeatAt ?? 0;
           const now = Date.now();
-          const offlineRecord = sanitizeForRTDB({
-            online: false,
-            isOnline: false,
-            lastSeen: now,
-            presence: { online: false, lastSeen: now, heartbeatAt: lastHeartbeat },
-          });
           const updates: Record<string, unknown> = {
-            [`devices/${deviceId}`]: offlineRecord,
+            [`devices/${deviceId}/online`]: false,
+            [`devices/${deviceId}/isOnline`]: false,
+            [`devices/${deviceId}/lastSeen`]: now,
+            [`devices/${deviceId}/presence/online`]: false,
+            [`devices/${deviceId}/presence/lastSeen`]: now,
+            [`devices/${deviceId}/presence/heartbeatAt`]: lastHeartbeat,
           };
           const parentUid = context.parentUid || device.parentUid;
           if (typeof parentUid === "string" && parentUid) {
-            updates[`parents/${parentUid}/children/${deviceId}`] = offlineRecord;
+            updates[`parents/${parentUid}/children/${deviceId}/online`] = false;
+            updates[`parents/${parentUid}/children/${deviceId}/isOnline`] = false;
+            updates[`parents/${parentUid}/children/${deviceId}/lastSeen`] = now;
+            updates[`parents/${parentUid}/children/${deviceId}/presence/online`] = false;
+            updates[`parents/${parentUid}/children/${deviceId}/presence/lastSeen`] = now;
+            updates[`parents/${parentUid}/children/${deviceId}/presence/heartbeatAt`] = lastHeartbeat;
           }
           await update(ref(db), updates);
+        } else {
+          throw new Error("Firebase user changed during child sign-out cleanup.");
         }
       } catch (error) {
         console.error("Child presence could not be marked offline before sign-out:", error);
@@ -153,7 +171,10 @@ export const stopAllChildMonitoringAndStreams = (
         console.error("Child session teardown failed:", result.reason);
       }
     });
-    if (presenceFailure) throw presenceFailure;
+    if (presenceFailure) {
+      childPresenceContext = context;
+      throw new ChildPresenceUpdateError();
+    }
     if (cleanupFailure) throw cleanupFailure.reason;
   })().finally(() => {
     childTeardownPromise = null;
@@ -283,8 +304,8 @@ export const getOrCreateChildPairingCode = async (
         c.pairingCode
     ) as any[];
 
-    const matchedByDevice = activeChildren.find((c) => c.deviceId === deviceId);
-    const existingChild = matchedByDevice || activeChildren[0];
+    const matchedByDevice = activeChildren.find((c) => norm(c.deviceId || "") === stableDeviceId);
+    const existingChild = matchedByDevice;
 
     if (existingChild?.pairingCode) {
       const linkedCode = norm(existingChild.pairingCode);
@@ -301,7 +322,14 @@ export const getOrCreateChildPairingCode = async (
     const savedCode = norm(snap.val());
     const devSnap = await get(pathRef(savedCode));
     const devData = devSnap.val();
-    if (devSnap.exists() && devData?.status !== "deleted" && devData?.status !== "unpaired") {
+    const savedDeviceId = norm(devData?.deviceId || "");
+    if (
+      devSnap.exists() &&
+      devData?.status !== "deleted" &&
+      devData?.status !== "unpaired" &&
+      (!devData?.childUid || devData.childUid === user.uid) &&
+      (!savedDeviceId || savedDeviceId === stableDeviceId)
+    ) {
       await bindChildUid(savedCode, user.uid);
       await ensureStableDeviceRecord(savedCode, stableDeviceId, user.uid, modelName);
       return savedCode;
@@ -346,6 +374,14 @@ const ensureStableDeviceRecord = async (
     pairingCode: code,
     deviceModelName: modelName,
   };
+  await bindChildUid(code, childUid);
+  await update(pathRef(code), {
+    deviceId,
+    childId: deviceId,
+    childUid,
+    pairingCode: code,
+    deviceModelName: modelName,
+  });
   await update(pathRef(deviceId), record);
 };
 

@@ -1,6 +1,8 @@
 library child_app;
 
 import 'package:flutter/material.dart';
+import '../auth/auth_service.dart';
+import '../auth/screens/auth_screen.dart';
 import 'viewmodels/child_view_model.dart';
 import 'views/child_home_screen.dart';
 
@@ -29,17 +31,44 @@ class KidGuardChildApp extends StatefulWidget {
 }
 
 class _KidGuardChildAppState extends State<KidGuardChildApp> {
-  late final ChildViewModel _viewModel;
+  final AuthService _authService = AuthService();
+  ChildViewModel? _viewModel;
+  bool _isCheckingAuth = true;
+  bool _isAuthenticated = false;
 
   @override
   void initState() {
     super.initState();
-    _viewModel = ChildViewModel();
+    _initializeAuth();
+  }
+
+  Future<void> _initializeAuth() async {
+    final authenticated = await _authService.checkInitialAuth();
+    if (!mounted) return;
+    if (authenticated) _createViewModel();
+    setState(() {
+      _isAuthenticated = authenticated;
+      _isCheckingAuth = false;
+    });
+  }
+
+  void _createViewModel() {
+    final uid = _authService.currentUserId;
+    if (!_authService.isEmailPasswordAuthenticated || uid == null) {
+      throw StateError('A signed-in Email & Password account is required.');
+    }
+    _viewModel ??= ChildViewModel()
+      ..setAuthenticatedUser(uid, _authService.currentUserEmail ?? '');
+  }
+
+  void _onAuthenticated() {
+    _createViewModel();
+    setState(() => _isAuthenticated = true);
   }
 
   @override
   void dispose() {
-    _viewModel.dispose();
+    _viewModel?.dispose();
     super.dispose();
   }
 
@@ -53,7 +82,11 @@ class _KidGuardChildAppState extends State<KidGuardChildApp> {
         scaffoldBackgroundColor: const Color(0xFFF4F6F4),
         fontFamily: 'Roboto',
       ),
-      home: ChildHomeScreen(viewModel: _viewModel),
+      home: _isCheckingAuth
+          ? const Scaffold(body: Center(child: CircularProgressIndicator()))
+          : !_isAuthenticated
+              ? AuthScreen(onAuthenticated: _onAuthenticated)
+              : ChildHomeScreen(viewModel: _viewModel!),
     );
   }
 }

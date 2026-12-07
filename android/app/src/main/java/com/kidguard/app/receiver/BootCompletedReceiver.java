@@ -23,7 +23,11 @@ public class BootCompletedReceiver extends BroadcastReceiver {
         if (context == null || action == null) return;
 
         String deviceId = HeartbeatForegroundService.getDeviceId(context);
-        if (!deviceId.matches("[A-Z0-9_-]{4,128}")) {
+        String uid = HeartbeatForegroundService.getUid(context);
+        if (!deviceId.matches("[A-Z0-9_-]{4,128}") ||
+                !uid.matches("[A-Za-z0-9_-]{1,128}") ||
+                HeartbeatForegroundService.getToken(context).isEmpty() ||
+                HeartbeatForegroundService.getRefreshToken(context).isEmpty()) {
             Log.w(TAG, "Skipping service start on action=" + action +
                     ": invalid or missing deviceId.");
             return;
@@ -33,6 +37,7 @@ public class BootCompletedReceiver extends BroadcastReceiver {
         Intent serviceIntent = new Intent(appContext, HeartbeatForegroundService.class)
                 .setAction(HeartbeatForegroundService.ACTION_START)
                 .putExtra(HeartbeatForegroundService.EXTRA_DEVICE_ID, deviceId)
+                .putExtra(HeartbeatForegroundService.EXTRA_UID, uid)
                 .putExtra(
                         HeartbeatForegroundService.EXTRA_PARENT_UID,
                         HeartbeatForegroundService.getParentUid(context)

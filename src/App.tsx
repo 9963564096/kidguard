@@ -30,6 +30,8 @@ import {
   database,
   bindChildUid,
   ensureAuthenticatedUser,
+  isEmailPasswordUser,
+  waitForAuthInitialization,
   sanitizeForRTDB,
   startHeartbeat,
   pushData,
@@ -48,6 +50,7 @@ import {
   onAuthStateChanged,
   registerChildSessionCleanup,
   setChildPresenceContext,
+  ChildPresenceUpdateError,
   stopAllChildMonitoringAndStreams,
   getNativeStreamingCredentials,
   getOrCreateChildPairingCode,
@@ -95,6 +98,10 @@ export const sendRemoteControlCommand = async (
   extraPayload?: Record<string, any>
 ) => {
   if (!database || !deviceId) return;
+  const user = await ensureAuthenticatedUser();
+  if (user.uid !== parentUid) {
+    throw new Error('Remote commands must be sent by the authenticated parent account.');
+  }
   const controlRef = ref(database, `devices/${deviceId.trim().toUpperCase()}/control`);
   const commandId = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
@@ -526,6 +533,7 @@ const AppContent: React.FC = () => {
         await NativeScreenCapture.startHeartbeatService({
           deviceId: childHardwareId,
           pairingCode,
+          uid: credentials.uid,
           parentUid: childParentUid || undefined,
           idToken: credentials.idToken,
           refreshToken: credentials.refreshToken,
@@ -628,10 +636,10 @@ const AppContent: React.FC = () => {
 
     let active = true;
     let unsubscribe: (() => void) | undefined;
-    void ensureAuthenticatedUser().then(() => {
+    void waitForAuthInitialization().then(() => {
       if (!active) return;
       unsubscribe = onAuthStateChanged(auth, (user: any) => {
-        if (user) {
+        if (isEmailPasswordUser(user)) {
           childSessionStoppedRef.current = false;
           const sessionUser = { uid: user.uid, email: user.email || '' };
           saveParentSession(sessionUser);
@@ -649,6 +657,11 @@ const AppContent: React.FC = () => {
           setSelectedRole(null);
           setDevices([]);
           setTelemetryByCode({});
+          if (user) {
+            void fbSignOut().catch((error) => {
+              console.error('[KidGuard] Failed to clear a non-Email/Password Firebase session:', error);
+            });
+          }
         }
         setIsAuthLoading(false);
       });
@@ -752,9 +765,11 @@ const AppContent: React.FC = () => {
       lastTelemetryPushRef.current = now;
 
       try {
+        const user = await ensureAuthenticatedUser();
+        if (user.uid !== currentUser?.uid || childSessionStoppedRef.current) return;
         const deviceRef = ref(database, `devices/${childHardwareId}`);
         const snap = await get(deviceRef);
-        if (childSessionStoppedRef.current) return;
+        if (childSessionStoppedRef.current || auth.currentUser?.uid !== user.uid) return;
         const data = snap.val();
 
         if (!data || data.status === 'unpaired' || data.status === 'deleted' || !data.parentUid || data.isPaired === false) {
@@ -797,9 +812,9 @@ const AppContent: React.FC = () => {
           guardian,
         });
 
-        if (childSessionStoppedRef.current) return;
+        if (childSessionStoppedRef.current || auth.currentUser?.uid !== user.uid) return;
         await update(ref(database, `devices/${childHardwareId}`), payload);
-        if (childSessionStoppedRef.current) return;
+        if (childSessionStoppedRef.current || auth.currentUser?.uid !== user.uid) return;
         await update(ref(database, `devices/${childHardwareId}/telemetry/battery`), {
           level: batteryLevel,
           isCharging,
@@ -808,10 +823,10 @@ const AppContent: React.FC = () => {
           health: batteryHealth,
           updatedAt: nowTs,
         });
-        if (childSessionStoppedRef.current) return;
+        if (childSessionStoppedRef.current || auth.currentUser?.uid !== user.uid) return;
         await update(ref(database, `devices/${childHardwareId}/location`), location);
 
-        if (childSessionStoppedRef.current) return;
+        if (childSessionStoppedRef.current || auth.currentUser?.uid !== user.uid) return;
         const parentUidToSync = data.parentUid || currentUser?.uid;
         if (!parentUidToSync) return;
 
@@ -1083,9 +1098,12 @@ const AppContent: React.FC = () => {
     setSelectedRole(null);
 
     const listenerHandles = nativeListenerHandlesRef.current.splice(0);
-    await Promise.all(listenerHandles.map((handle) => handle.remove()));
-    await syncChildTelemetryInFlightRef.current;
-    if (clearSession) await stopNativeChildServices();
+    try {
+      await Promise.all(listenerHandles.map((handle) => handle.remove()));
+      await syncChildTelemetryInFlightRef.current;
+    } finally {
+      if (clearSession) await stopNativeChildServices();
+    }
   }, [cleanupAudioWebRTC, cleanupCameraHardware]);
 
   useEffect(
@@ -1738,6 +1756,10 @@ const AppContent: React.FC = () => {
     } catch (error) {
       teardownError = error;
       console.error('[KidGuard] Child session teardown before sign-out failed:', error);
+      if (error instanceof ChildPresenceUpdateError) {
+        showToast('Reconnect to mark this device offline before signing out.');
+        return;
+      }
     }
     await fbSignOut();
     setCurrentUser(null);
@@ -1775,8 +1797,15 @@ const AppContent: React.FC = () => {
     setSelectedRole(null);
   };
 
-  const handleToggleScreenMirror = () => {
+  const handleToggleScreenMirror = async () => {
     if (!childHardwareId) return;
+    const user = await ensureAuthenticatedUser().catch((error: unknown) => {
+      console.error('[KidGuard] Screen capture requires an Email & Password session:', error);
+      showToast('Sign in with your Email & Password account before sharing the screen.');
+      return null;
+    });
+    if (!user) return;
+    if (user.uid !== currentUser?.uid) return;
     const next = !screenMirrorActive;
     screenCaptureDesiredRef.current = next;
     if (!next) {
@@ -1795,8 +1824,15 @@ const AppContent: React.FC = () => {
     }
   };
 
-  const handleToggleCameraStream = () => {
+  const handleToggleCameraStream = async () => {
     if (!childHardwareId) return;
+    const user = await ensureAuthenticatedUser().catch((error: unknown) => {
+      console.error('[KidGuard] Camera streaming requires an Email & Password session:', error);
+      showToast('Sign in with your Email & Password account before starting the camera.');
+      return null;
+    });
+    if (!user) return;
+    if (user.uid !== currentUser?.uid) return;
     const next = !cameraStreamActive;
     if (!next) stopNativeCameraService();
     setCameraStreamActive(next);
@@ -1838,6 +1874,19 @@ const AppContent: React.FC = () => {
       const stableSnap = await get(ref(database, `devices/${childHardwareId}`));
       const parentUid = stableSnap.val()?.parentUid || '';
       const now = Date.now();
+      await update(ref(database, `devices/${newCode}`), {
+        deviceId: childHardwareId,
+        childId: childHardwareId,
+        childUid: user.uid,
+        parentUid: parentUid || null,
+        pairingCode: newCode,
+        deviceName: resolvedName,
+        deviceModelName: resolvedName,
+        status: 'pending',
+        online: true,
+        ts: now,
+        updatedAt: now,
+      });
       await update(ref(database), {
         [`user_pairing_codes/${currentUser.uid}`]: newCode,
         [`devices/${newCode}/deviceId`]: childHardwareId,

@@ -1,11 +1,8 @@
-import 'dart:convert';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:http/http.dart' as http;
 
 /// Authentication service for KidGuard
-/// Supports Email & Password as well as local Passcode (PIN) security,
-/// with Firebase Auth support and resilient offline/local fallback.
+/// Uses persistent Firebase Email & Password sessions for account access.
 class AuthService {
   static final AuthService _instance = AuthService._internal();
   factory AuthService() => _instance;
@@ -16,44 +13,37 @@ class AuthService {
 
   // In-memory session state (mirrored from persistent storage)
   String? _selectedRole; // 'parent' or 'child'
-  bool _rememberRole = true;
-
-  bool get isAuthenticated => _firebaseAuth.currentUser != null;
+  bool get isAuthenticated => isEmailPasswordAuthenticated;
   String? get currentUserEmail => _firebaseAuth.currentUser?.email;
   String? get currentUserId => _firebaseAuth.currentUser?.uid;
   String? get selectedRole => _selectedRole;
 
+  bool _isEmailPasswordUser(User? user) =>
+      user != null &&
+      !user.isAnonymous &&
+      user.providerData.any((provider) => provider.providerId == 'password');
+
+  bool get isEmailPasswordAuthenticated =>
+      _isEmailPasswordUser(_firebaseAuth.currentUser);
+
   Future<User> ensureAuthenticatedUser() async {
-    final currentUser = _firebaseAuth.currentUser;
-    if (currentUser != null) return currentUser;
     await _firebaseAuth.authStateChanges().first;
-    final restoredUser = _firebaseAuth.currentUser;
-    if (restoredUser != null) return restoredUser;
-    final credential = await _firebaseAuth.signInAnonymously();
-    final anonymousUser = credential.user;
-    if (anonymousUser == null) throw StateError('Anonymous Firebase sign-in returned no user.');
-    return anonymousUser;
+    final user = _firebaseAuth.currentUser;
+    if (!_isEmailPasswordUser(user)) {
+      throw StateError('Sign in with an Email & Password account before using KidGuard.');
+    }
+    return user;
   }
 
   /// Check initial authentication state and load persisted role
   Future<bool> checkInitialAuth() async {
     _prefs = await SharedPreferences.getInstance();
     _selectedRole = _prefs?.getString('kidguard_role');
-    return _firebaseAuth.currentUser != null;
-  }
-
-  /// Sets or updates a 4 to 6-digit local security passcode
-  Future<bool> setPasscode(String pin) async {
-    if (pin.length < 4) return false;
-    _prefs?.setString('kidguard_local_pin', pin);
-    return true;
-  }
-
-  /// Verifies entered passcode PIN (Legacy/Mock flow preserved for UI)
-  Future<bool> verifyPasscode(String pin) async {
-    final storedPin = _prefs?.getString('kidguard_local_pin');
-    if (storedPin == null) return true; // Initial access
-    return storedPin == pin;
+    await _firebaseAuth.authStateChanges().first;
+    final user = _firebaseAuth.currentUser;
+    if (_isEmailPasswordUser(user)) return true;
+    if (user != null) await _firebaseAuth.signOut();
+    return false;
   }
 
   /// Sign in with Email and Password
@@ -94,15 +84,9 @@ class AuthService {
     }
   }
 
-  /// Quick Demo Login for instant testing
-  void signInAsDemo(String role) {
-    setRole(role);
-  }
-
   /// Save chosen device role: 'parent' or 'child'
   void setRole(String role, {bool remember = true}) {
     _selectedRole = role;
-    _rememberRole = remember;
     if (remember) {
       _prefs?.setString('kidguard_role', role);
     } else {
@@ -121,6 +105,5 @@ class AuthService {
     await _firebaseAuth.signOut();
     _selectedRole = null;
     _prefs?.remove('kidguard_role');
-    _prefs?.remove('kidguard_local_pin');
   }
 }

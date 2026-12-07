@@ -11,8 +11,6 @@ import 'package:firebase_database/firebase_database.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Firebase.initializeApp();
-  final authService = AuthService();
-  await authService.ensureAuthenticatedUser();
   FirebaseDatabase.instanceFor(
     app: Firebase.app(),
     databaseURL: 'https://kidguard-3b499-default-rtdb.asia-southeast1.firebasedatabase.app',
@@ -30,8 +28,8 @@ class KidGuardApp extends StatefulWidget {
 
 class _KidGuardAppState extends State<KidGuardApp> {
   final AuthService _authService = AuthService();
-  late final ChildViewModel _childViewModel;
-  late final ParentViewModel _parentViewModel;
+  ChildViewModel? _childViewModel;
+  ParentViewModel? _parentViewModel;
 
   bool _isInitialized = false;
   bool _isAuthenticated = false;
@@ -40,52 +38,66 @@ class _KidGuardAppState extends State<KidGuardApp> {
   @override
   void initState() {
     super.initState();
-    _childViewModel = ChildViewModel();
-    final parentUid = _authService.currentUserId;
-    if (parentUid == null) throw StateError('Firebase Auth user was not established before startup.');
-    _parentViewModel = ParentViewModel(parentUid: parentUid);
     _initApp();
+  }
+
+  void _initializeViewModels() {
+    final uid = _authService.currentUserId;
+    if (!_authService.isEmailPasswordAuthenticated || uid == null) {
+      throw StateError('A signed-in Email & Password account is required.');
+    }
+    _childViewModel ??= ChildViewModel();
+    _parentViewModel ??= ParentViewModel(parentUid: uid);
   }
 
   Future<void> _initApp() async {
     final authed = await _authService.checkInitialAuth();
+    if (authed) {
+      _initializeViewModels();
+      if (_authService.selectedRole == 'child') {
+        _childViewModel!.setAuthenticatedUser(
+          _authService.currentUserId!,
+          _authService.currentUserEmail ?? '',
+        );
+      }
+    }
     setState(() {
       _isAuthenticated = authed;
       _currentRole = _authService.selectedRole;
       _isInitialized = true;
-      
-      if (_isAuthenticated && _currentRole == 'child' && _authService.currentUserId != null) {
-        _childViewModel.setAuthenticatedUser(
-          _authService.currentUserId!, 
-          _authService.currentUserEmail ?? 'kadimpatimoshe@gmail.com'
-        );
-      }
     });
   }
 
   @override
   void dispose() {
-    _childViewModel.dispose();
-    _parentViewModel.dispose();
+    _childViewModel?.dispose();
+    _parentViewModel?.dispose();
     super.dispose();
   }
 
   void _onAuthenticated() {
+    _initializeViewModels();
     setState(() {
       _isAuthenticated = true;
       _currentRole = _authService.selectedRole;
       
       // If logging in as child, establish the account link immediately
       if (_currentRole == 'child' && _authService.currentUserId != null) {
-        _childViewModel.setAuthenticatedUser(
-          _authService.currentUserId!, 
-          _authService.currentUserEmail ?? 'unknown@kidguard.family'
+        _childViewModel!.setAuthenticatedUser(
+          _authService.currentUserId!,
+          _authService.currentUserEmail ?? '',
         );
       }
     });
   }
 
   void _onRoleSelected(String role) {
+    if (role == 'child' && _authService.currentUserId != null) {
+      _childViewModel!.setAuthenticatedUser(
+        _authService.currentUserId!,
+        _authService.currentUserEmail ?? '',
+      );
+    }
     setState(() {
       _currentRole = role;
     });
@@ -98,8 +110,12 @@ class _KidGuardAppState extends State<KidGuardApp> {
     });
   }
 
-  void _onSignOut() {
-    _authService.signOut();
+  Future<void> _onSignOut() async {
+    await _authService.signOut();
+    _childViewModel?.dispose();
+    _parentViewModel?.dispose();
+    _childViewModel = null;
+    _parentViewModel = null;
     setState(() {
       _isAuthenticated = false;
       _currentRole = null;
@@ -136,7 +152,7 @@ class _KidGuardAppState extends State<KidGuardApp> {
       );
     }
 
-    // Step 1: Initial Launch Auth Check (Passcode PIN or Email & Password)
+    // Step 1: Require a persistent Email & Password Firebase session.
     if (!_isAuthenticated) {
       return AuthScreen(onAuthenticated: _onAuthenticated);
     }
@@ -151,16 +167,18 @@ class _KidGuardAppState extends State<KidGuardApp> {
 
     // Step 3A: Parent Dashboard Console with 4-Digit Bind Code Pairing
     if (_currentRole == 'parent') {
+      if (_parentViewModel == null) return const SizedBox.shrink();
       return ParentDashboardScreen(
-        viewModel: _parentViewModel,
+        viewModel: _parentViewModel!,
         onSwitchRole: _onSwitchRole,
         onSignOut: _onSignOut,
       );
     }
 
     // Step 3B: Child Protection Client with 4-Digit Code Generator
+    if (_childViewModel == null) return const SizedBox.shrink();
     return Scaffold(
-      body: ChildHomeScreen(viewModel: _childViewModel),
+      body: ChildHomeScreen(viewModel: _childViewModel!),
       bottomNavigationBar: Container(
         height: 48,
         color: Colors.white,

@@ -7,7 +7,7 @@ KidGuard Kid Pro is a professional-grade parental control and child protection s
 - **Real-Time Screen Mirroring**: High-performance frame capture with low latency.
 - **WebRTC Camera & Audio**: Encrypted, peer-to-peer environmental monitoring.
 - **Capacitor Android Streaming**: Child-side camera/WebRTC and MediaProjection RTDB screen sync run under visible Android foreground notifications with a Stop action. Screen capture requires Android's per-session consent; force-stop, permission revocation, and device/OEM process termination can still stop a stream.
-- **Enterprise-Grade Security**: Real Firebase Authentication (Email/Google) and secure data sync.
+- **Account Security**: Firebase Email & Password authentication with persistent sessions and authenticated data sync.
 - **Offline Persistence**: Database persistence enabled for reliable tracking in poor connectivity.
 
 ---
@@ -15,9 +15,8 @@ KidGuard Kid Pro is a professional-grade parental control and child protection s
 ## Complete Onboarding & Pairing Architecture
 
 ### 1. Initial App Launch & Authentication
-- **Initial Auth Check**: On startup, KidGuard checks for existing authenticated sessions or configured passcodes.
-- **Passcode (PIN) Lock**: Clean 4-digit PIN screen with visual dots and an on-screen numeric keypad for rapid, secure device locking.
-- **Email & Password Login / Register**: Full credentials authentication with validation, password visibility toggle, and instant one-tap demo access.
+- **Persistent Auth Check**: On startup, KidGuard restores a persistent Email & Password Firebase session; unauthenticated users must sign in before pairing or syncing.
+- **Email & Password Login / Register**: Account creation and sign-in use Firebase Email & Password credentials.
 - Implemented in Flutter (`lib/auth/screens/auth_screen.dart`, `lib/auth/auth_service.dart`) and Web (`src/App.tsx`, `src/components/AuthModal.tsx`).
 
 ### 2. Device Role Selection (Parent vs. Child)
@@ -47,9 +46,9 @@ KidGuard Kid Pro is a professional-grade parental control and child protection s
 lib/
 ├── main.dart                               # App entrypoint coordinating Auth, Role, and Apps
 ├── auth/
-│   ├── auth_service.dart                   # Auth state, PIN passcode & email credential manager
+│   ├── auth_service.dart                   # Persistent Email & Password Firebase session manager
 │   └── screens/
-│       └── auth_screen.dart                # Passcode PIN keypad & Email/Password form
+│       └── auth_screen.dart                # Email/Password login and registration form
 ├── role_selection/
 │   └── screens/
 │       └── role_selection_screen.dart      # Role chooser: Parent Console vs Child Companion

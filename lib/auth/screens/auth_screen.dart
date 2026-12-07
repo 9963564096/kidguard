@@ -17,8 +17,8 @@ class AuthScreen extends StatefulWidget {
 
 class _AuthScreenState extends State<AuthScreen> {
   final AuthService _authService = AuthService();
-  final TextEditingController _emailController = TextEditingController(text: 'kadimpatimoshe@gmail.com');
-  final TextEditingController _passwordController = TextEditingController(text: 'secret123');
+  final TextEditingController _emailController = TextEditingController();
+  final TextEditingController _passwordController = TextEditingController();
   
   bool _isRegistering = false;
   bool _obscurePassword = true;
@@ -131,23 +131,6 @@ class _AuthScreenState extends State<AuthScreen> {
 
                   const SizedBox(height: 20),
 
-                  // Quick Demo Login Button
-                  TextButton.icon(
-                    onPressed: () {
-                      _emailController.text = 'kadimpatimoshe@gmail.com';
-                      _passwordController.text = 'secret123';
-                      _handleEmailSubmit();
-                    },
-                    icon: const Icon(Icons.bolt_rounded, size: 16, color: Color(0xFF0A9B70)),
-                    label: const Text(
-                      'Quick Demo Access',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                        color: Color(0xFF0A9B70),
-                      ),
-                    ),
-                  ),
                 ],
               ),
             ),

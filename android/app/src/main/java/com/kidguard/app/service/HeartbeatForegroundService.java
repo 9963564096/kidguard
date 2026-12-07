@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.util.Base64;
 import android.util.Log;
 
 import androidx.annotation.Nullable;
@@ -38,6 +39,7 @@ public class HeartbeatForegroundService extends Service {
     public static final String ACTION_STOP = "com.kidguard.app.heartbeat.STOP";
     public static final String EXTRA_CODE = "code";
     public static final String EXTRA_DEVICE_ID = "deviceId";
+    public static final String EXTRA_UID = "uid";
     public static final String EXTRA_PARENT_UID = "parentUid";
     public static final String EXTRA_TOKEN = "token";
     public static final String EXTRA_REFRESH_TOKEN = "refreshToken";
@@ -90,6 +92,7 @@ public class HeartbeatForegroundService extends Service {
         if (intent != null) {
             String code = intent.getStringExtra(EXTRA_CODE);
             String deviceId = intent.getStringExtra(EXTRA_DEVICE_ID);
+            String uid = intent.getStringExtra(EXTRA_UID);
             String parentUid = intent.getStringExtra(EXTRA_PARENT_UID);
             String token = intent.getStringExtra(EXTRA_TOKEN);
             String refreshToken = intent.getStringExtra(EXTRA_REFRESH_TOKEN);
@@ -101,6 +104,9 @@ public class HeartbeatForegroundService extends Service {
             }
             if (deviceId != null && !deviceId.trim().isEmpty()) {
                 saveDeviceId(this, deviceId.trim());
+            }
+            if (uid != null && !uid.trim().isEmpty()) {
+                saveUid(this, uid.trim());
             }
             if (parentUid != null) {
                 saveParentUid(this, parentUid);
@@ -121,7 +127,9 @@ public class HeartbeatForegroundService extends Service {
             }
         }
 
-        if (!isValidDeviceId(getDeviceId(this))) {
+        if (!isValidDeviceId(getDeviceId(this)) || !isValidUid(getUid(this)) ||
+                !isEmailPasswordToken(getToken(this), getUid(this)) ||
+                getRefreshToken(this).isEmpty()) {
             stopServiceCleanly();
             return START_NOT_STICKY;
         }
@@ -151,7 +159,7 @@ public class HeartbeatForegroundService extends Service {
         handler.removeCallbacks(heartbeatLoop);
         cachedToken = "";
         tokenExpiresAt = 0;
-        preferences(this).edit().remove("t").remove("rt").apply();
+        preferences(this).edit().remove("t").remove("rt").remove("uid").apply();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } else {
@@ -178,7 +186,7 @@ public class HeartbeatForegroundService extends Service {
             try {
                 JSONObject refreshed = refreshIdToken(apiKey, refreshToken);
                 String freshToken = refreshed.optString("id_token", "");
-                if (!freshToken.isEmpty()) {
+                if (isEmailPasswordToken(freshToken, getUid(this))) {
                     cachedToken = freshToken;
                     tokenExpiresAt = System.currentTimeMillis() + TOKEN_LIFETIME_MS;
                     saveToken(this, freshToken);
@@ -188,7 +196,7 @@ public class HeartbeatForegroundService extends Service {
                     }
                     return freshToken;
                 }
-                Log.w(TAG, "Firebase token refresh returned no ID token.");
+                Log.w(TAG, "Firebase token refresh did not return a valid Email & Password session.");
             } catch (IOException | JSONException error) {
                 Log.w(TAG, "Unable to refresh the Firebase ID token.", error);
             }
@@ -228,7 +236,12 @@ public class HeartbeatForegroundService extends Service {
             if (status < 200 || status >= 300) {
                 throw new IOException("Firebase token refresh failed with HTTP " + status + ".");
             }
-            return new JSONObject(readAll(connection.getInputStream()));
+            JSONObject tokens = new JSONObject(readAll(connection.getInputStream()));
+            if (!getUid(this).equals(tokens.optString("user_id")) ||
+                    !isEmailPasswordToken(tokens.optString("id_token"), getUid(this))) {
+                throw new IOException("Firebase refresh token does not belong to this Email & Password user.");
+            }
+            return tokens;
         } finally {
             if (connection != null) connection.disconnect();
         }
@@ -243,6 +256,10 @@ public class HeartbeatForegroundService extends Service {
                 if (!running) return;
                 String token = resolveToken(false);
                 if (!running) return;
+                if (!isEmailPasswordToken(token, getUid(this))) {
+                    Log.w(TAG, "Skipping heartbeat without a valid Email & Password Firebase session.");
+                    return;
+                }
                 int status = patchHeartbeat(deviceId, token);
                 if (status == 401 || status == 403) {
                     if (!running) return;
@@ -360,6 +377,17 @@ public class HeartbeatForegroundService extends Service {
         return value != null ? value.trim().toUpperCase() : "";
     }
 
+    public static void saveUid(Context context, String uid) {
+        if (context == null || uid == null) return;
+        preferences(context).edit().putString("uid", uid.trim()).apply();
+    }
+
+    public static String getUid(Context context) {
+        if (context == null) return "";
+        String value = preferences(context).getString("uid", "");
+        return value != null ? value.trim() : "";
+    }
+
     public static void saveParentUid(Context context, String parentUid) {
         if (context == null || parentUid == null) return;
         preferences(context).edit().putString("parentUid", parentUid.trim()).apply();
@@ -437,6 +465,29 @@ public class HeartbeatForegroundService extends Service {
         return deviceId != null && deviceId.matches("[A-Z0-9_-]{4,128}");
     }
 
+    private static boolean isValidUid(String uid) {
+        return uid != null && uid.matches("[A-Za-z0-9_-]{1,128}");
+    }
+
+    private static boolean isEmailPasswordToken(String token, String uid) {
+        try {
+            String[] parts = token.split("\\.");
+            if (parts.length != 3 || !isValidUid(uid)) return false;
+            byte[] payload = Base64.decode(
+                    parts[1],
+                    Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING
+            );
+            JSONObject claims = new JSONObject(new String(payload, StandardCharsets.UTF_8));
+            JSONObject firebase = claims.optJSONObject("firebase");
+            return uid.equals(claims.optString("sub")) &&
+                    !claims.optString("email").isEmpty() &&
+                    firebase != null &&
+                    "password".equals(firebase.optString("sign_in_provider"));
+        } catch (Exception error) {
+            return false;
+        }
+    }
+
     private void createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(
@@ -463,12 +514,14 @@ public class HeartbeatForegroundService extends Service {
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
         String deviceId = getDeviceId(this);
-        if (!isValidDeviceId(deviceId) || getToken(this).isEmpty() ||
+        if (!isValidDeviceId(deviceId) || !isValidUid(getUid(this)) ||
+                getToken(this).isEmpty() ||
                 getRefreshToken(this).isEmpty()) return;
 
         Intent serviceIntent = new Intent(getApplicationContext(), HeartbeatForegroundService.class)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_DEVICE_ID, deviceId)
+                .putExtra(EXTRA_UID, getUid(this))
                 .putExtra(EXTRA_PARENT_UID, getParentUid(this))
                 .putExtra(EXTRA_TOKEN, getToken(this))
                 .putExtra(EXTRA_REFRESH_TOKEN, getRefreshToken(this))

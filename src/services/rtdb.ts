@@ -3,11 +3,11 @@ import {
   getAuth,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
-  signInAnonymously,
   signOut as fbSignOut,
   onAuthStateChanged,
   setPersistence,
   browserLocalPersistence,
+  type User,
 } from "firebase/auth";
 import {
   getDatabase,
@@ -32,18 +32,21 @@ export const db = getDatabase(app, DB_URL);
 const persistenceReady = setPersistence(auth, browserLocalPersistence);
 export { onAuthStateChanged };
 
-let authenticationPromise: Promise<import("firebase/auth").User> | null = null;
-export const ensureAuthenticatedUser = () => {
-  if (auth.currentUser) return Promise.resolve(auth.currentUser);
-  if (!authenticationPromise) {
-    authenticationPromise = persistenceReady.then(() => auth.authStateReady()).then(async () => {
-      if (auth.currentUser) return auth.currentUser;
-      return (await signInAnonymously(auth)).user;
-    }).finally(() => {
-      authenticationPromise = null;
-    });
+export const isEmailPasswordUser = (user: User | null): user is User =>
+  Boolean(user && !user.isAnonymous && user.providerData.some((provider) => provider.providerId === "password"));
+
+export const waitForAuthInitialization = async () => {
+  await persistenceReady;
+  await auth.authStateReady();
+};
+
+export const ensureAuthenticatedUser = async () => {
+  await waitForAuthInitialization();
+  const user = auth.currentUser;
+  if (!isEmailPasswordUser(user)) {
+    throw new Error("Sign in with an Email & Password account before using KidGuard.");
   }
-  return authenticationPromise;
+  return user;
 };
 
 export type StreamMode = "camera" | "audio" | "screen";
@@ -57,11 +60,25 @@ const clean = (data: any) =>
   JSON.parse(JSON.stringify(data ?? {}, (_, v) => (typeof v === "number" && !Number.isFinite(v) ? 0 : v)));
 
 // ---------------- AUTH ----------------
-export const signInWithEmail = (email: string, pass: string) =>
-  signInWithEmailAndPassword(auth, email, pass).then((r) => r.user);
+export const signInWithEmail = async (email: string, pass: string) => {
+  await persistenceReady;
+  const user = (await signInWithEmailAndPassword(auth, email, pass)).user;
+  if (!isEmailPasswordUser(user)) {
+    await fbSignOut(auth);
+    throw new Error("KidGuard requires an Email & Password account.");
+  }
+  return user;
+};
 
-export const signUpWithEmail = (email: string, pass: string) =>
-  createUserWithEmailAndPassword(auth, email, pass).then((r) => r.user);
+export const signUpWithEmail = async (email: string, pass: string) => {
+  await persistenceReady;
+  const user = (await createUserWithEmailAndPassword(auth, email, pass)).user;
+  if (!isEmailPasswordUser(user)) {
+    await fbSignOut(auth);
+    throw new Error("KidGuard requires an Email & Password account.");
+  }
+  return user;
+};
 
 export const signOut = () => fbSignOut(auth);
 

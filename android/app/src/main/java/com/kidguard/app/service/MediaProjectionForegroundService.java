@@ -96,8 +96,10 @@ public class MediaProjectionForegroundService extends Service {
         String databaseUrl = intent.getStringExtra(CameraForegroundService.EXTRA_DATABASE_URL);
         String refreshToken = intent.getStringExtra(CameraForegroundService.EXTRA_REFRESH_TOKEN);
         if (pairingCode == null || !pairingCode.matches("[A-Z0-9_-]{4,128}") ||
-                uid == null || apiKey == null ||
-                databaseUrl == null || refreshToken == null) {
+                uid == null || !uid.matches("[A-Za-z0-9_-]{1,128}") ||
+                apiKey == null || apiKey.trim().isEmpty() ||
+                databaseUrl == null || databaseUrl.trim().isEmpty() ||
+                refreshToken == null || refreshToken.trim().isEmpty()) {
             reportError("Authenticated screen-stream configuration is missing.");
             stopSelf(startId);
             return START_NOT_STICKY;

@@ -1,5 +1,6 @@
 package com.kidguard.app.service;
 
+import android.util.Base64;
 import android.util.Log;
 import org.json.JSONObject;
 import java.io.BufferedReader;
@@ -27,6 +28,11 @@ final class FirebaseRtdbRestClient {
     private long idTokenExpiresAt;
 
     FirebaseRtdbRestClient(String apiKey, String databaseUrl, String refreshToken, String expectedUid) {
+        if (apiKey == null || apiKey.trim().isEmpty() ||
+                refreshToken == null || refreshToken.trim().isEmpty() ||
+                expectedUid == null || !expectedUid.matches("[A-Za-z0-9_-]{1,128}")) {
+            throw new IllegalArgumentException("Authenticated Email & Password credentials are required.");
+        }
         this.apiKey = apiKey;
         String normalizedUrl = databaseUrl.replaceAll("/+$", "");
         if (!TRUSTED_DATABASE_URL.equals(normalizedUrl)) {
@@ -159,13 +165,36 @@ final class FirebaseRtdbRestClient {
             if (!expectedUid.equals(tokens.getString("user_id"))) {
                 throw new IOException("Firebase native stream user does not match the device owner.");
             }
-            idToken = tokens.getString("id_token");
+            String refreshedIdToken = tokens.getString("id_token");
+            if (!isEmailPasswordToken(refreshedIdToken, expectedUid)) {
+                throw new IOException("Native streaming requires an Email & Password Firebase session.");
+            }
+            idToken = refreshedIdToken;
             refreshToken = tokens.getString("refresh_token");
             long expiresIn = Long.parseLong(tokens.getString("expires_in"));
             idTokenExpiresAt = System.currentTimeMillis() + expiresIn * 1000;
             return idToken;
         } catch (Exception error) {
             throw new IOException("Firebase token refresh returned an invalid response.", error);
+        }
+    }
+
+    private static boolean isEmailPasswordToken(String token, String uid) {
+        try {
+            String[] parts = token.split("\\.");
+            if (parts.length != 3) return false;
+            byte[] payload = Base64.decode(
+                    parts[1],
+                    Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING
+            );
+            JSONObject claims = new JSONObject(new String(payload, StandardCharsets.UTF_8));
+            JSONObject firebase = claims.optJSONObject("firebase");
+            return uid.equals(claims.optString("sub")) &&
+                    !claims.optString("email").isEmpty() &&
+                    firebase != null &&
+                    "password".equals(firebase.optString("sign_in_provider"));
+        } catch (Exception error) {
+            return false;
         }
     }
 
