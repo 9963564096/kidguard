@@ -116,6 +116,7 @@
             android:name=".service.MediaProjectionForegroundService"
             android:enabled="true"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="mediaProjection" />
 
         <!-- Keeps native camera capture and WebRTC streaming active while the app is backgrounded. -->
@@ -127,19 +128,19 @@
             android:foregroundServiceType="camera|microphone|mediaProjection" />
 
         <service
+            android:name=".service.AudioForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="microphone" />
+
+        <service
             android:name=".service.HeartbeatForegroundService"
             android:enabled="true"
             android:exported="false"
             android:directBootAware="true"
             android:stopWithTask="false"
             android:foregroundServiceType="dataSync" />
-
-        <!-- Real Audio Microphone Capture Service (API 34 Type: microphone) -->
-        <service
-            android:name=".service.AudioCaptureService"
-            android:enabled="false"
-            android:exported="false"
-            android:foregroundServiceType="microphone" />
 
         <!-- Notification Listener Service for Incoming Alerts -->
         <service

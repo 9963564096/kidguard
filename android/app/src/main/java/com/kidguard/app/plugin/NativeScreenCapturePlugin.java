@@ -19,6 +19,7 @@ import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 import com.getcapacitor.PermissionState;
 import com.kidguard.app.service.CameraForegroundService;
+import com.kidguard.app.service.AudioForegroundService;
 import com.kidguard.app.service.HeartbeatForegroundService;
 import com.kidguard.app.service.MediaProjectionForegroundService;
 
@@ -29,7 +30,8 @@ import com.kidguard.app.service.MediaProjectionForegroundService;
         @Permission(alias = "streaming", strings = {
             Manifest.permission.CAMERA,
             Manifest.permission.RECORD_AUDIO
-        })
+        }),
+        @Permission(alias = "audio", strings = { Manifest.permission.RECORD_AUDIO })
     }
 )
 public class NativeScreenCapturePlugin extends Plugin {
@@ -54,6 +56,8 @@ public class NativeScreenCapturePlugin extends Plugin {
                         if (commandId != null) event.put("commandId", commandId);
                         String cameraFacing = intent.getStringExtra(CameraForegroundService.EXTRA_CAMERA_FACING);
                         if (cameraFacing != null) event.put("cameraFacing", cameraFacing);
+                        String mode = intent.getStringExtra(CameraForegroundService.EXTRA_MODE);
+                        if (mode != null) event.put("mode", mode);
                         notifyListeners("cameraStatus", event);
                         return;
                     }
@@ -123,7 +127,38 @@ public class NativeScreenCapturePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void requestAudioPermission(PluginCall call) {
+        if (getPermissionState("audio") == PermissionState.GRANTED) {
+            JSObject result = new JSObject();
+            result.put("granted", true);
+            call.resolve(result);
+            return;
+        }
+        requestPermissionForAlias("audio", call, "audioPermissionResult");
+    }
+
+    @PermissionCallback
+    private void audioPermissionResult(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("granted", getPermissionState("audio") == PermissionState.GRANTED);
+        call.resolve(result);
+    }
+
+    @PluginMethod
     public void startCameraService(PluginCall call) {
+        startMediaService(call, CameraForegroundService.class, "camera");
+    }
+
+    @PluginMethod
+    public void startAudioService(PluginCall call) {
+        startMediaService(call, AudioForegroundService.class, "audio");
+    }
+
+    private void startMediaService(
+            PluginCall call,
+            Class<? extends CameraForegroundService> serviceClass,
+            String mode
+    ) {
         if (call.getString("pairingCode") == null ||
                 !isValidFirebaseUid(call.getString("uid")) ||
                 call.getString("apiKey") == null ||
@@ -133,7 +168,7 @@ public class NativeScreenCapturePlugin extends Plugin {
             call.reject("Authenticated camera-stream configuration is missing.");
             return;
         }
-        Intent serviceIntent = new Intent(getContext(), CameraForegroundService.class);
+        Intent serviceIntent = new Intent(getContext(), serviceClass);
         serviceIntent.setAction(CameraForegroundService.ACTION_START);
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_CODE, "pairingCode");
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_UID, "uid");
@@ -142,7 +177,7 @@ public class NativeScreenCapturePlugin extends Plugin {
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_REFRESH_TOKEN, "refreshToken");
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_ICE_SERVERS, "iceServers");
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_CAMERA_FACING, "cameraFacing");
-        serviceIntent.putExtra(CameraForegroundService.EXTRA_MODE, "camera");
+        serviceIntent.putExtra(CameraForegroundService.EXTRA_MODE, mode);
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 ContextCompat.startForegroundService(getContext(), serviceIntent);
@@ -151,7 +186,7 @@ public class NativeScreenCapturePlugin extends Plugin {
             }
             call.resolve();
         } catch (RuntimeException error) {
-            call.reject("Unable to keep the camera stream active in the background: " + error.getMessage(), error);
+            call.reject("Unable to keep the media stream active in the background: " + error.getMessage(), error);
         }
     }
 
@@ -159,6 +194,22 @@ public class NativeScreenCapturePlugin extends Plugin {
     public void stopCameraService(PluginCall call) {
         getContext().stopService(new Intent(getContext(), CameraForegroundService.class));
         call.resolve();
+    }
+
+    @PluginMethod
+    public void stopAudioService(PluginCall call) {
+        getContext().stopService(new Intent(getContext(), AudioForegroundService.class));
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void getActiveStreams(PluginCall call) {
+        String pairingCode = call.getString("pairingCode");
+        JSObject result = new JSObject();
+        result.put("camera", CameraForegroundService.isStreamingFor("camera", pairingCode));
+        result.put("audio", CameraForegroundService.isStreamingFor("audio", pairingCode));
+        result.put("screen", MediaProjectionForegroundService.isCaptureActiveFor(pairingCode));
+        call.resolve(result);
     }
 
     @PluginMethod
@@ -221,6 +272,7 @@ public class NativeScreenCapturePlugin extends Plugin {
     private void stopAllChildServices() {
         Context context = getContext();
         context.stopService(new Intent(context, CameraForegroundService.class));
+        context.stopService(new Intent(context, AudioForegroundService.class));
         context.stopService(new Intent(context, MediaProjectionForegroundService.class));
         context.stopService(new Intent(context, HeartbeatForegroundService.class));
         Context storageContext = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N

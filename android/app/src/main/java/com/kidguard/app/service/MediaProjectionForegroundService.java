@@ -19,6 +19,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
 import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.util.Log;
@@ -52,12 +53,15 @@ public class MediaProjectionForegroundService extends Service {
     private static final String CHANNEL_ID = "screen_capture";
     private static final int NOTIFICATION_ID = 4102;
     private static final long FRAME_INTERVAL_MS = 1000;
+    private static final long COMMAND_POLL_INTERVAL_MS = 2000;
     private static final int MAX_FRAME_WIDTH = 480;
     private static volatile boolean captureActive;
     private static volatile String activePairingCode;
     private final ExecutorService rtdbExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean frameWritePending = new AtomicBoolean();
     private final AtomicBoolean databaseReconnectPending = new AtomicBoolean();
+    private final AtomicBoolean commandPollPending = new AtomicBoolean();
+    private final Handler commandHandler = new Handler(Looper.getMainLooper());
 
     private MediaProjection mediaProjection;
     private MediaProjection.Callback projectionCallback;
@@ -69,6 +73,15 @@ public class MediaProjectionForegroundService extends Service {
     private long lastFrameAt;
     private String pairingCode;
     private FirebaseRtdbRestClient database;
+    private String lastCommandId = "";
+    private final Runnable commandPoll = new Runnable() {
+        @Override
+        public void run() {
+            if (stopping) return;
+            pollStopCommand();
+            commandHandler.postDelayed(this, COMMAND_POLL_INTERVAL_MS);
+        }
+    };
 
     public static boolean isCaptureActive() {
         return captureActive;
@@ -133,6 +146,8 @@ public class MediaProjectionForegroundService extends Service {
             activePairingCode = pairingCode;
             captureActive = true;
             startCapture();
+            commandHandler.removeCallbacks(commandPoll);
+            commandHandler.post(commandPoll);
         } catch (RuntimeException error) {
             Log.e(TAG, "Unable to initialize screen sharing.", error);
             reportError("Unable to initialize screen sharing: " + error.getMessage());
@@ -299,6 +314,42 @@ public class MediaProjectionForegroundService extends Service {
         }
     }
 
+    private void pollStopCommand() {
+        FirebaseRtdbRestClient client = database;
+        String code = pairingCode;
+        if (stopping || client == null || code == null ||
+                !commandPollPending.compareAndSet(false, true)) return;
+        try {
+            rtdbExecutor.execute(() -> {
+                try {
+                    if (stopping) return;
+                    JSONObject command = client.get("devices/" + code + "/control");
+                    if (command == null) return;
+                    String name = command.optString("cmd", command.optString("command", ""));
+                    String commandId = command.optString("commandId", command.optString("id", ""));
+                    boolean unacknowledged = !command.optBoolean("acknowledged", true) ||
+                            !command.optBoolean("ack", true);
+                    if (!"stopScreenShare".equalsIgnoreCase(name) ||
+                            commandId.isEmpty() || commandId.equals(lastCommandId) || !unacknowledged) return;
+                    lastCommandId = commandId;
+                    JSONObject ack = new JSONObject();
+                    ack.put("acknowledged", true);
+                    ack.put("ack", true);
+                    ack.put("executedAt", System.currentTimeMillis());
+                    client.patch("devices/" + code + "/control", ack);
+                    stopCapture(true);
+                } catch (Exception error) {
+                    if (!stopping) Log.w(TAG, "Screen-share stop command poll failed.", error);
+                } finally {
+                    commandPollPending.set(false);
+                }
+            });
+        } catch (RuntimeException error) {
+            commandPollPending.set(false);
+            if (!stopping) Log.e(TAG, "Screen-share stop command could not be queued.", error);
+        }
+    }
+
     private void stopCapture(boolean stopProjection) {
         stopCapture(stopProjection, true);
     }
@@ -306,6 +357,7 @@ public class MediaProjectionForegroundService extends Service {
     private void stopCapture(boolean stopProjection, boolean publishStopState) {
         if (stopping) return;
         stopping = true;
+        commandHandler.removeCallbacks(commandPoll);
         captureActive = false;
         activePairingCode = null;
         if (publishStopState && database != null && pairingCode != null) {
@@ -313,6 +365,7 @@ public class MediaProjectionForegroundService extends Service {
                 JSONObject payload = new JSONObject();
                 payload.put("status", "stopped");
                 payload.put("isSharing", false);
+                payload.put("frame", JSONObject.NULL);
                 payload.put("stoppedAt", System.currentTimeMillis());
                 FirebaseRtdbRestClient client = database;
                 String code = pairingCode;
@@ -418,7 +471,7 @@ public class MediaProjectionForegroundService extends Service {
         activePairingCode = null;
         if (mediaProjection != null || imageReader != null) {
             sendStatus("stopped", null);
-            stopCapture(true, false);
+            stopCapture(true, true);
         }
         rtdbExecutor.shutdown();
         super.onDestroy();

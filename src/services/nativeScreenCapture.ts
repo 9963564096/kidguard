@@ -21,6 +21,7 @@ export interface NativeScreenCaptureFrame {
 
 export interface NativeCameraServiceStatus {
   status: string;
+  mode?: 'camera' | 'audio' | 'screen';
   message?: string;
   commandId?: string;
   cameraFacing?: string;
@@ -52,14 +53,24 @@ export interface NativeSwitchCameraOptions {
   commandId?: string;
 }
 
+export interface NativeActiveStreams {
+  camera: boolean;
+  audio: boolean;
+  screen: boolean;
+}
+
 interface NativeScreenCapturePlugin {
   requestCameraNotificationPermission(): Promise<{ granted: boolean }>;
   requestStreamingPermissions(): Promise<{ granted: boolean }>;
+  requestAudioPermission(): Promise<{ granted: boolean }>;
   startHeartbeatService(options: NativeHeartbeatOptions): Promise<void>;
   stopHeartbeatService(): Promise<void>;
   stopAllChildServices(): Promise<void>;
   startCameraService(options: NativeStreamingOptions): Promise<void>;
+  startAudioService(options: NativeStreamingOptions): Promise<void>;
   stopCameraService(): Promise<void>;
+  stopAudioService(): Promise<void>;
+  getActiveStreams(options: { pairingCode: string }): Promise<NativeActiveStreams>;
   switchCamera(options: NativeSwitchCameraOptions): Promise<void>;
   startCapture(options: NativeStreamingOptions): Promise<{ started: boolean; status: string }>;
   stopCapture(): Promise<void>;

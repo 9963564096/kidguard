@@ -55,6 +55,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
@@ -78,12 +79,15 @@ public class CameraForegroundService extends Service {
 
     private static final String TAG = "KidGuardCameraService";
     private static final String CHANNEL_ID = "active_stream";
-    private static final int NOTIFICATION_ID = 4103;
+    private static final int CAMERA_NOTIFICATION_ID = 4103;
+    private static final int AUDIO_NOTIFICATION_ID = 4104;
+    private static final int SCREEN_NOTIFICATION_ID = 4105;
     private static final long SIGNAL_POLL_MS = 1200;
     private static final String RESTART_PREFS = "native_camera_service";
     private static final String RESTART_CONFIG_KEY = "encrypted_config";
     private static final String RESTART_KEY_ALIAS = "native_camera_service_config";
     private static boolean peerConnectionFactoryInitialized;
+    private static final ConcurrentHashMap<String, String> ACTIVE_STREAMS = new ConcurrentHashMap<>();
 
     private final ExecutorService signalingExecutor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -110,6 +114,10 @@ public class CameraForegroundService extends Service {
     private MediaProjection.Callback projectionCallback;
     private Runnable signalingPoll;
 
+    public static boolean isStreamingFor(String streamMode, String pairingCode) {
+        return pairingCode != null && pairingCode.equals(ACTIVE_STREAMS.get(streamMode));
+    }
+
     @Override
     public synchronized int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
@@ -120,7 +128,7 @@ public class CameraForegroundService extends Service {
                 clearRestartConfiguration();
                 sendStatus("error", "The saved camera stream configuration could not be restored.");
                 stopSelf(startId);
-                return START_NOT_STICKY;
+                return "camera".equals(mode) ? START_STICKY : START_NOT_STICKY;
             }
             if (intent == null) {
                 stopSelf(startId);
@@ -186,12 +194,11 @@ public class CameraForegroundService extends Service {
                 stopSelf(startId);
                 return START_NOT_STICKY;
             }
-        } else {
+        } else if ("screen".equals(mode)) {
             clearRestartConfiguration();
         }
-        if (!"screen".equals(mode) && !"camera".equals(mode)) {
+        if (!"screen".equals(mode) && !"camera".equals(mode) && !"audio".equals(mode)) {
             sendStatus("error", "Unsupported native stream mode.");
-            clearRestartConfiguration();
             stopSelf(startId);
             return START_NOT_STICKY;
         }
@@ -207,11 +214,13 @@ public class CameraForegroundService extends Service {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 int serviceType = "screen".equals(mode)
                         ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                        : ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA |
-                          ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-                startForeground(NOTIFICATION_ID, notification, serviceType);
+                        : "audio".equals(mode)
+                            ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                            : ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA |
+                              ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                startForeground(notificationId(), notification, serviceType);
             } else {
-                startForeground(NOTIFICATION_ID, notification);
+                startForeground(notificationId(), notification);
             }
         } catch (RuntimeException error) {
             Log.e(TAG, "Unable to start the visible streaming service.", error);
@@ -225,14 +234,20 @@ public class CameraForegroundService extends Service {
             database = new FirebaseRtdbRestClient(apiKey, databaseUrl, refreshToken, uid);
         } catch (IllegalArgumentException error) {
             sendStatus("error", error.getMessage());
-            clearRestartConfiguration();
             stopSelf(startId);
             return START_NOT_STICKY;
         }
+        ACTIVE_STREAMS.put(mode, code);
         starting = true;
         Intent startIntent = intent;
         signalingExecutor.execute(() -> startStreaming(startIntent));
         return "camera".equals(mode) ? START_STICKY : START_NOT_STICKY;
+    }
+
+    private int notificationId() {
+        if ("audio".equals(mode)) return AUDIO_NOTIFICATION_ID;
+        if ("screen".equals(mode)) return SCREEN_NOTIFICATION_ID;
+        return CAMERA_NOTIFICATION_ID;
     }
 
     private void persistCameraConfiguration(Intent intent) throws Exception {
@@ -303,6 +318,7 @@ public class CameraForegroundService extends Service {
     }
 
     private void clearRestartConfiguration() {
+        if (getClass() != CameraForegroundService.class) return;
         getSharedPreferences(RESTART_PREFS, MODE_PRIVATE)
                 .edit()
                 .remove(RESTART_CONFIG_KEY)
@@ -320,22 +336,27 @@ public class CameraForegroundService extends Service {
         if (stopped) return;
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                if (!"screen".equals(mode) &&
+                if (("camera".equals(mode) &&
                     (checkSelfPermission(android.Manifest.permission.CAMERA) !=
                             android.content.pm.PackageManager.PERMISSION_GRANTED ||
                      checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
+                            android.content.pm.PackageManager.PERMISSION_GRANTED)) ||
+                    ("audio".equals(mode) &&
+                     checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
                             android.content.pm.PackageManager.PERMISSION_GRANTED)) {
-                    throw new IllegalStateException("Camera and microphone permissions are required.");
+                    throw new IllegalStateException("The requested camera or microphone permission is required.");
                 }
             }
             EglBase sharedEglBase = ensureEglBase();
             initializePeerConnectionFactory();
-            textureHelper = SurfaceTextureHelper.create("KidGuardCapture", sharedEglBase.getEglBaseContext());
-            videoSource = factory.createVideoSource(false);
-            capturer = createCapturer(intent);
-            if (capturer == null) throw new IllegalStateException("No supported Android media capturer was found.");
-            capturer.initialize(textureHelper, getApplicationContext(), videoSource.getCapturerObserver());
-            capturer.startCapture(1280, 720, 20);
+            if (!"audio".equals(mode)) {
+                textureHelper = SurfaceTextureHelper.create("KidGuardCapture", sharedEglBase.getEglBaseContext());
+                videoSource = factory.createVideoSource(false);
+                capturer = createCapturer(intent);
+                if (capturer == null) throw new IllegalStateException("No supported Android media capturer was found.");
+                capturer.initialize(textureHelper, getApplicationContext(), videoSource.getCapturerObserver());
+                capturer.startCapture(1280, 720, 20);
+            }
 
             List<PeerConnection.IceServer> servers = parseIceServers(intent.getStringExtra(EXTRA_ICE_SERVERS));
             PeerConnection.RTCConfiguration config = new PeerConnection.RTCConfiguration(servers);
@@ -363,8 +384,10 @@ public class CameraForegroundService extends Service {
             });
             if (peerConnection == null) throw new IllegalStateException("WebRTC peer connection could not be created.");
 
-            videoTrack = factory.createVideoTrack("kidguard-video", videoSource);
-            peerConnection.addTrack(videoTrack, Collections.singletonList("kidguard-stream"));
+            if (videoSource != null) {
+                videoTrack = factory.createVideoTrack("kidguard-video", videoSource);
+                peerConnection.addTrack(videoTrack, Collections.singletonList("kidguard-stream"));
+            }
             if (!"screen".equals(mode)) {
                 audioSource = factory.createAudioSource(new MediaConstraints());
                 audioTrack = factory.createAudioTrack("kidguard-audio", audioSource);
@@ -568,23 +591,37 @@ public class CameraForegroundService extends Service {
                 String commandId = command.optString("commandId", command.optString("id", ""));
                 boolean unacknowledged = !command.optBoolean("acknowledged", true) ||
                         !command.optBoolean("ack", true);
-                if (!commandId.isEmpty() && !commandId.equals(lastCommandId) && unacknowledged) {
-                    if (!"switchCamera".equalsIgnoreCase(name)) {
-                        lastCommandId = commandId;
-                    }
+                boolean commandMatchesMode =
+                        ("camera".equals(mode) && (
+                            "stopStream".equalsIgnoreCase(name) ||
+                            "switchCamera".equalsIgnoreCase(name) ||
+                            "startStream".equalsIgnoreCase(name) ||
+                            "startCamera".equalsIgnoreCase(name))) ||
+                        ("audio".equals(mode) && (
+                            "stopAudio".equalsIgnoreCase(name) ||
+                            "startAudio".equalsIgnoreCase(name))) ||
+                        ("screen".equals(mode) && (
+                            "stopScreenShare".equalsIgnoreCase(name) ||
+                            "startScreenShare".equalsIgnoreCase(name)));
+                if (!commandId.isEmpty() && !commandId.equals(lastCommandId) &&
+                        unacknowledged && commandMatchesMode) {
+                    lastCommandId = commandId;
                     JSONObject ack = new JSONObject();
                     ack.put("acknowledged", true);
                     ack.put("ack", true);
                     ack.put("executedAt", System.currentTimeMillis());
                     database.patch("devices/" + code + "/control", ack);
-                    if ("stopStream".equalsIgnoreCase(name) || "stopScreenShare".equalsIgnoreCase(name)) {
+                    if ("stopStream".equalsIgnoreCase(name) ||
+                            "stopScreenShare".equalsIgnoreCase(name) ||
+                            "stopAudio".equalsIgnoreCase(name)) {
                         stopStreaming("stopped");
                         return;
                     }
                     if ("switchCamera".equalsIgnoreCase(name)) {
                         switchCamera(command.optString("cameraFacing", cameraFacing), commandId);
                     }
-                    if ("startStream".equalsIgnoreCase(name) || "startCamera".equalsIgnoreCase(name)) {
+                    if ("startStream".equalsIgnoreCase(name) || "startCamera".equalsIgnoreCase(name) ||
+                            "startAudio".equalsIgnoreCase(name) || "startScreenShare".equalsIgnoreCase(name)) {
                         restartOfferIfDisconnected();
                     }
                 }
@@ -678,6 +715,7 @@ public class CameraForegroundService extends Service {
         Intent event = new Intent(ACTION_EVENT);
         event.setPackage(getPackageName());
         event.putExtra(EXTRA_STATUS, status);
+        if (mode != null) event.putExtra(EXTRA_MODE, mode);
         if (message != null) event.putExtra("message", message);
         if (commandId != null) event.putExtra("commandId", commandId);
         if (facing != null) event.putExtra(EXTRA_CAMERA_FACING, facing);
@@ -693,7 +731,8 @@ public class CameraForegroundService extends Service {
     }
 
     private String streamPath() {
-        return "devices/" + code + ( "screen".equals(mode) ? "/screen" : "/stream");
+        return "devices/" + code +
+                ("screen".equals(mode) ? "/screen" : "audio".equals(mode) ? "/audio" : "/stream");
     }
 
     private void fail(String message) {
@@ -709,18 +748,28 @@ public class CameraForegroundService extends Service {
         if (stopped) return;
         stopped = true;
         starting = false;
-        clearRestartConfiguration();
+        if ("camera".equals(mode)) clearRestartConfiguration();
+        if (mode != null && code != null) ACTIVE_STREAMS.remove(mode, code);
         if (signalingPoll != null) mainHandler.removeCallbacks(signalingPoll);
         try {
             if (publishStopState && database != null && code != null && mode != null) {
                 JSONObject status = new JSONObject();
                 status.put("status", finalStatus);
                 status.put("stoppedAt", System.currentTimeMillis());
+                status.put("offer", JSONObject.NULL);
+                status.put("answer", JSONObject.NULL);
+                status.put("childCandidates", JSONObject.NULL);
+                status.put("parentCandidates", JSONObject.NULL);
                 FirebaseRtdbRestClient client = database;
                 String path = streamPath();
                 signalingExecutor.execute(() -> {
-                    try { client.patch(path, status); }
-                    catch (Exception error) { Log.e(TAG, "Unable to update stream stop status.", error); }
+                    try {
+                        client.patch(path, status);
+                    } catch (Exception error) {
+                        Log.e(TAG, "Unable to update stream stop status.", error);
+                    } finally {
+                        client.clearCredentials();
+                    }
                     finally { client.clearCredentials(); }
                 });
             }
@@ -765,7 +814,7 @@ public class CameraForegroundService extends Service {
     }
 
     private Notification buildNotification() {
-        Intent stopIntent = new Intent(this, CameraForegroundService.class);
+        Intent stopIntent = new Intent(this, getClass());
         stopIntent.setAction(ACTION_STOP);
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
@@ -778,10 +827,13 @@ public class CameraForegroundService extends Service {
         boolean screen = "screen".equals(mode);
         return new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_launcher)
-                .setContentTitle(screen ? "Screen sharing is active" : "Camera stream is active")
+                .setContentTitle(screen ? "Screen sharing is active" :
+                        "audio".equals(mode) ? "Microphone stream is active" : "Camera stream is active")
                 .setContentText(screen
                         ? "KidGuard is sharing this screen. Tap Stop to end."
-                        : "KidGuard camera and microphone are in use. Tap Stop to end.")
+                        : "audio".equals(mode)
+                            ? "KidGuard microphone is in use. Tap Stop to end."
+                            : "KidGuard camera and microphone are in use. Tap Stop to end.")
                 .setContentIntent(open)
                 .setOngoing(true)
                 .setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -793,6 +845,7 @@ public class CameraForegroundService extends Service {
         Intent event = new Intent(ACTION_EVENT);
         event.setPackage(getPackageName());
         event.putExtra(EXTRA_STATUS, status);
+        if (mode != null) event.putExtra(EXTRA_MODE, mode);
         if (message != null) event.putExtra("message", message);
         sendBroadcast(event);
     }
@@ -805,7 +858,7 @@ public class CameraForegroundService extends Service {
 
     @Override
     public void onDestroy() {
-        if (!stopped) stopStreaming("stopped", false);
+        if (!stopped) stopStreaming("stopped");
         signalingExecutor.shutdown();
         if (factory != null) {
             factory.dispose();

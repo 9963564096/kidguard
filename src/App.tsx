@@ -188,6 +188,14 @@ const stopNativeCameraService = () => {
   }
 };
 
+const stopNativeAudioService = () => {
+  if (Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('NativeScreenCapture')) {
+    void NativeScreenCapture.stopAudioService().catch((error: unknown) => {
+      console.error('[KidGuard] Failed to stop native audio streaming:', error);
+    });
+  }
+};
+
 const stopNativeChildServices = async () => {
   if (Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('NativeScreenCapture')) {
     await NativeScreenCapture.stopAllChildServices();
@@ -550,6 +558,43 @@ const AppContent: React.FC = () => {
       active = false;
     };
   }, [selectedRole, pairingCode, childHardwareId, childParentUid]);
+
+  useEffect(() => {
+    if (
+      selectedRole !== 'child' ||
+      !currentUser ||
+      !childHardwareId ||
+      Capacitor.getPlatform() !== 'android' ||
+      !Capacitor.isPluginAvailable('NativeScreenCapture')
+    ) return;
+
+    let active = true;
+    NativeScreenCapture.getActiveStreams({ pairingCode: childHardwareId })
+      .then((streams) => {
+        if (!active || childSessionStoppedRef.current) return;
+        if (streams.camera) {
+          cameraStartRequestedRef.current = true;
+          setCameraStreamActive(true);
+          setChildStreamStatus('Reattached to active native camera stream');
+        }
+        if (streams.audio) {
+          setAudioStreamActive(true);
+          setAudioSignalingStatus('Reattached to active native microphone stream');
+        }
+        if (streams.screen) {
+          screenCaptureDesiredRef.current = true;
+          setScreenMirrorActive(true);
+          setChildScreenStatus('Reattached to active screen sharing service');
+        }
+      })
+      .catch((error: unknown) => {
+        console.error('[KidGuard] Failed to query native stream state:', error);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedRole, currentUser?.uid, childHardwareId]);
 
   useEffect(() => {
     if (selectedRole !== 'child' || !database || !childHardwareId || !pairingCode) return;
@@ -1117,6 +1162,59 @@ const AppContent: React.FC = () => {
       return;
     }
 
+    const isAndroidNative =
+      Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('NativeScreenCapture');
+    if (isAndroidNative) {
+      let active = true;
+      let statusListener: { remove: () => Promise<void> } | null = null;
+      const startNativeAudio = async () => {
+        try {
+          statusListener = await NativeScreenCapture.addListener('cameraStatus', (event) => {
+            if (!active || (event.mode && event.mode !== 'audio')) return;
+            if (event.status === 'started' || event.status === 'connected') {
+              setAudioSignalingStatus('Native microphone stream active');
+            } else if (event.status === 'stopped') {
+              setAudioStreamActive(false);
+              setAudioSignalingStatus('Microphone stream stopped');
+            } else if (event.status === 'error') {
+              setAudioSignalingStatus(event.message || 'Native microphone stream failed');
+              setAudioStreamActive(false);
+            }
+          });
+          if (!active) {
+            await statusListener.remove();
+            return;
+          }
+          const permission = await NativeScreenCapture.requestAudioPermission();
+          if (!active) return;
+          if (!permission.granted) throw new Error('Microphone permission is required for audio streaming.');
+          if (childSessionStoppedRef.current) return;
+          const credentials = await getNativeStreamingCredentials();
+          if (!active || childSessionStoppedRef.current) return;
+          const rtcConfiguration = await getPeerConfiguration();
+          if (!active || childSessionStoppedRef.current) return;
+          await NativeScreenCapture.startAudioService({
+            ...credentials,
+            pairingCode: childHardwareId,
+            iceServers: JSON.stringify(rtcConfiguration.iceServers),
+          });
+        } catch (error) {
+          if (!active) return;
+          const message = error instanceof Error ? error.message : 'Failed to start native microphone stream.';
+          setAudioSignalingStatus(`Error: ${message}`);
+          setAudioStreamActive(false);
+          stopNativeAudioService();
+          showToast(`Audio Error: ${message}`);
+        }
+      };
+
+      void startNativeAudio();
+      return () => {
+        active = false;
+        if (statusListener) void statusListener.remove();
+      };
+    }
+
     let isMounted = true;
     let cleanupFn: (() => void) | null = null;
 
@@ -1213,6 +1311,7 @@ const AppContent: React.FC = () => {
         setAudioStreamActive(true);
         showToast('Parent started Live Audio stream');
       } else if (cmd === 'stopAudio') {
+        stopNativeAudioService();
         setAudioStreamActive(false);
         await stopStreamNode(childHardwareId, 'audio', () => !active || childSessionStoppedRef.current).catch(() => {});
         showToast('Live Audio stream stopped');
@@ -1332,7 +1431,7 @@ const AppContent: React.FC = () => {
     const startCameraSession = async () => {
       if (isAndroidNative) {
         cameraStatusListener = await NativeScreenCapture.addListener('cameraStatus', (event) => {
-          if (!active) return;
+          if (!active || (event.mode && event.mode !== 'camera')) return;
           if (event.status === 'stop_requested' || event.status === 'stopped') {
             setCameraStreamActive(false);
             setChildStreamStatus('Camera stream stopped');
@@ -1849,6 +1948,7 @@ const AppContent: React.FC = () => {
   const handleToggleAudioStream = () => {
     if (!pairingCode) return;
     const next = !audioStreamActive;
+    if (!next) stopNativeAudioService();
     setAudioStreamActive(next);
     showToast(next ? 'Starting WebRTC Audio Stream...' : 'Stopping WebRTC Audio Stream');
   };
