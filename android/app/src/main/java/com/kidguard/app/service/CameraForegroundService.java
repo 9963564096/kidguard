@@ -101,6 +101,7 @@ public class CameraForegroundService extends Service {
     private volatile boolean stopped;
     private volatile boolean starting;
     private volatile boolean remoteDescriptionSet;
+    private volatile long lastStreamStatusUpdateAt;
     private FirebaseRtdbRestClient database;
     private PeerConnectionFactory factory;
     private volatile PeerConnection peerConnection;
@@ -397,7 +398,10 @@ public class CameraForegroundService extends Service {
             JSONObject initialState = new JSONObject();
             initialState.put("status", "active");
             initialState.put("mode", mode);
-            initialState.put("startedAt", System.currentTimeMillis());
+            long now = System.currentTimeMillis();
+            initialState.put("startedAt", now);
+            initialState.put("updatedAt", now);
+            lastStreamStatusUpdateAt = now;
             if (stopped) return;
             database.patch(streamPath(), initialState);
             if (stopped) return;
@@ -522,13 +526,16 @@ public class CameraForegroundService extends Service {
             payload.put("type", offer.type.canonicalForm());
             payload.put("sdp", offer.description);
             payload.put("initiator", uid);
-            payload.put("timestamp", System.currentTimeMillis());
+            long now = System.currentTimeMillis();
+            payload.put("timestamp", now);
             JSONObject update = new JSONObject();
             update.put("offer", payload);
             update.put("answer", JSONObject.NULL);
             update.put("childCandidates", JSONObject.NULL);
             update.put("status", "active");
+            update.put("updatedAt", now);
             database.patch(streamPath(), update);
+            lastStreamStatusUpdateAt = now;
         } catch (Exception error) {
             fail("Unable to publish the WebRTC offer.");
         }
@@ -585,6 +592,15 @@ public class CameraForegroundService extends Service {
                 }
             }
 
+            long now = System.currentTimeMillis();
+            if (now - lastStreamStatusUpdateAt >= 20_000) {
+                JSONObject status = new JSONObject();
+                status.put("status", "active");
+                status.put("updatedAt", now);
+                database.patch(streamPath(), status);
+                lastStreamStatusUpdateAt = now;
+            }
+
             JSONObject command = database.get("devices/" + code + "/control");
             if (command != null) {
                 String name = command.optString("cmd", command.optString("command", ""));
@@ -622,7 +638,7 @@ public class CameraForegroundService extends Service {
                     }
                     if ("startStream".equalsIgnoreCase(name) || "startCamera".equalsIgnoreCase(name) ||
                             "startAudio".equalsIgnoreCase(name) || "startScreenShare".equalsIgnoreCase(name)) {
-                        restartOfferIfDisconnected();
+                        restartOfferForNewParent();
                     }
                 }
             }
@@ -633,11 +649,9 @@ public class CameraForegroundService extends Service {
         if (!stopped) scheduleSignalingPoll();
     }
 
-    private void restartOfferIfDisconnected() {
+    private void restartOfferForNewParent() {
         PeerConnection connection = peerConnection;
-        if (connection == null || connection.iceConnectionState() == PeerConnection.IceConnectionState.CONNECTED ||
-                connection.iceConnectionState() == PeerConnection.IceConnectionState.COMPLETED) return;
-        if (connection.signalingState() != PeerConnection.SignalingState.STABLE) return;
+        if (connection == null || connection.signalingState() != PeerConnection.SignalingState.STABLE) return;
 
         remoteDescriptionSet = false;
         receivedCandidates.clear();

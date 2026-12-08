@@ -27,6 +27,8 @@ import {
   WebRTCSignalingSession 
 } from '../services/webrtc';
 
+const INITIAL_SCREEN_FRAME_TIMEOUT_MS = 10_000;
+
 interface ScreenMirrorViewProps {
   devices: ParentChildDevice[];
   selectedDevice: ParentChildDevice | null;
@@ -69,7 +71,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
   const streamSessionGenerationRef = useRef(0);
   const lastRtdbFrameRef = useRef<{ frame: string; timestamp?: number } | null>(null);
   const rtdbUnsubRef = useRef<(() => void) | null>(null);
-  const threeSecondTimerRef = useRef<any>(null);
+  const initialFrameTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const pairingCode = currentDevice?.pairingCode || '';
   const modelName = currentDevice?.deviceModelName || currentDevice?.telemetry?.deviceModelName || `Device ${currentDevice?.childId?.slice(0, 8) || 'Child'}`;
@@ -80,9 +82,9 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
     streamSessionGenerationRef.current += 1;
     webrtcStreamActiveRef.current = false;
     lastRtdbFrameRef.current = null;
-    if (threeSecondTimerRef.current) {
-      clearTimeout(threeSecondTimerRef.current);
-      threeSecondTimerRef.current = null;
+    if (initialFrameTimerRef.current) {
+      clearTimeout(initialFrameTimerRef.current);
+      initialFrameTimerRef.current = null;
     }
     if (rtdbUnsubRef.current) {
       rtdbUnsubRef.current();
@@ -138,18 +140,20 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
     }
     setStatusMessage(`Connecting to /devices/${code}/screen & WebRTC screen session…`);
 
-    // Requirement: If no live screen stream is received within 3 seconds,
-    // display fallback status: 'Waiting for child device screen stream...' with a retry connection button
-    threeSecondTimerRef.current = setTimeout(() => {
+    // Give normal screen-capture startup and WebRTC/ICE negotiation time to complete.
+    initialFrameTimerRef.current = setTimeout(() => {
       if (
         streamSessionGenerationRef.current === sessionGeneration &&
         !hasReceivedStreamRef.current
       ) {
         setIsWaitingForStream(true);
         setConnectionState('waiting');
-        setStatusMessage('Waiting for child device screen stream...');
+        setStatusMessage(
+          `No live screen frame received from ${modelName} within 10 seconds. ` +
+          'The child may be offline, signed out, or disconnected.'
+        );
       }
-    }, 3000);
+    }, INITIAL_SCREEN_FRAME_TIMEOUT_MS);
 
     // 1. Listen to live screen frame feeds from Firebase RTDB at /devices/{pairingCode}/screen
     if (code) {
@@ -261,7 +265,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
       console.warn('Screen share initialization exception:', err);
     });
 
-  }, [deviceLive, isMirroring, parentUid, cleanupStream]);
+  }, [deviceLive, isMirroring, modelName, parentUid, cleanupStream]);
 
   useEffect(() => {
     if (deviceLive || !isMirroring) return;
@@ -582,9 +586,8 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
                 )}
 
                 {/* 3. REQUIREMENT: FALLBACK STATUS BANNER & CARD
-                    If no live screen stream is received within 3 seconds,
-                    display a fallback status: 'Waiting for child device screen stream...' 
-                    with a retry connection button instead of mock YouTube content */}
+                    If no live screen stream is received within 10 seconds,
+                    display a fallback status and retry connection button instead of mock content */}
                 {isWaitingForDisplay && !isLiveStreamActive && isMirroring && (
                   <div className="absolute inset-0 z-20 p-5 flex flex-col items-center justify-center text-center bg-[#0d1a16] text-[#f4f8f5] animate-in fade-in duration-300">
                     
@@ -605,7 +608,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
                         Waiting for child device screen stream...
                       </h4>
                       <p className="text-[11px] text-neutral-400 leading-relaxed">
-                        No live screen frame received from <span className="text-white font-semibold">{modelName}</span> within 3 seconds.
+                        No live screen frame received from <span className="text-white font-semibold">{modelName}</span> within 10 seconds. The child may be offline, signed out, or disconnected.
                       </p>
                     </div>
 
@@ -638,7 +641,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
                   </div>
                 )}
 
-                {/* 4. Connecting initial state (< 3 seconds) */}
+                {/* 4. Connecting initial state (before the 10-second wait expires) */}
                 {!deviceLive && isMirroring && (
                   <div className="absolute inset-0 z-20 flex flex-col items-center justify-center p-6 text-center bg-[#0d1a16] text-neutral-300">
                     <AlertCircle className="w-10 h-10 text-rose-400 mb-3" />
@@ -666,7 +669,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
                     </p>
                     <div className="mt-4 flex items-center gap-2 text-[10px] font-mono text-emerald-400">
                       <Loader2 className="w-3 h-3 animate-spin" />
-                      Awaiting child stream (3s timeout)…
+                      Awaiting child stream (10s timeout)…
                     </div>
                   </div>
                 )}

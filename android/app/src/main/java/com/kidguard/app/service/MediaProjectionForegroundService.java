@@ -329,7 +329,9 @@ public class MediaProjectionForegroundService extends Service {
                     String commandId = command.optString("commandId", command.optString("id", ""));
                     boolean unacknowledged = !command.optBoolean("acknowledged", true) ||
                             !command.optBoolean("ack", true);
-                    if (!"stopScreenShare".equalsIgnoreCase(name) ||
+                    boolean startCommand = "startScreenShare".equalsIgnoreCase(name);
+                    boolean stopCommand = "stopScreenShare".equalsIgnoreCase(name);
+                    if ((!startCommand && !stopCommand) ||
                             commandId.isEmpty() || commandId.equals(lastCommandId) || !unacknowledged) return;
                     lastCommandId = commandId;
                     JSONObject ack = new JSONObject();
@@ -337,9 +339,17 @@ public class MediaProjectionForegroundService extends Service {
                     ack.put("ack", true);
                     ack.put("executedAt", System.currentTimeMillis());
                     client.patch("devices/" + code + "/control", ack);
-                    stopCapture(true);
+                    if (stopCommand) {
+                        stopCapture(true);
+                    } else if (!stopping) {
+                        JSONObject status = new JSONObject();
+                        status.put("status", "streaming");
+                        status.put("isSharing", true);
+                        status.put("updatedAt", System.currentTimeMillis());
+                        client.patch("devices/" + code + "/screen", status);
+                    }
                 } catch (Exception error) {
-                    if (!stopping) Log.w(TAG, "Screen-share stop command poll failed.", error);
+                    if (!stopping) Log.w(TAG, "Screen-share command poll failed.", error);
                 } finally {
                     commandPollPending.set(false);
                 }

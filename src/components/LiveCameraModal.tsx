@@ -4,6 +4,8 @@ import { startParentWebRTCSession, WebRTCSignalingSession } from '../services/we
 import { database, isDeviceLive, registerChildSessionCleanup, sendCmd } from '../services/firebase';
 import { ref, onValue } from 'firebase/database';
 
+const INITIAL_STREAM_TIMEOUT_MS = 10_000;
+
 interface Props {
   device: any;
   parentUid: string;
@@ -198,7 +200,7 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
       }, delay);
     };
     const isWaitingForInitialStream = () =>
-      Date.now() - sessionStartedAt < 4000 && !mediaReceived;
+      Date.now() - sessionStartedAt < INITIAL_STREAM_TIMEOUT_MS && !mediaReceived;
     let latestConnectionState: RTCPeerConnectionState = 'new';
     const deferDisconnect = (reason: string) => {
       if (disconnectTimerRef.current !== null) {
@@ -217,7 +219,7 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
       if (isMounted && !isStoppedByParentRef.current && !mediaReceived) {
         scheduleReconnect('no stream received');
       }
-    }, 4000);
+    }, INITIAL_STREAM_TIMEOUT_MS);
 
     if (database && targetCode) {
       const channel = mode === 'audio' ? 'audio' : 'stream';
@@ -288,6 +290,14 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
         if (initialStreamTimer !== null) {
           window.clearTimeout(initialStreamTimer);
           initialStreamTimer = null;
+        }
+        if (reconnectTimerRef.current !== null) {
+          window.clearTimeout(reconnectTimerRef.current);
+          reconnectTimerRef.current = null;
+        }
+        if (disconnectTimerRef.current !== null) {
+          window.clearTimeout(disconnectTimerRef.current);
+          disconnectTimerRef.current = null;
         }
         streamStartedRef.current = true;
 
@@ -364,7 +374,7 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
         if (!isMounted || isStoppedByParentRef.current) return;
         if (isWaitingForInitialStream()) {
           console.warn('Live stream startup error during connection grace period:', err);
-          scheduleReconnect(err.message || 'stream error');
+          setStatus('Connecting to child stream...');
           return;
         }
         setStatus(`Stream Error: ${err.message}`);
@@ -383,7 +393,7 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
         const msg = err instanceof Error ? err.message : 'failed to start session';
         if (isWaitingForInitialStream()) {
           console.warn('Live stream startup error during connection grace period:', err);
-          scheduleReconnect(msg);
+          setStatus('Connecting to child stream...');
           return;
         }
         setStatus(`Stream Error: ${msg}`);
