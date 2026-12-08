@@ -28,6 +28,7 @@ import {
 } from '../services/webrtc';
 
 const INITIAL_SCREEN_FRAME_TIMEOUT_MS = 10_000;
+const SCREEN_FRAME_STALE_AFTER_MS = 15_000;
 
 interface ScreenMirrorViewProps {
   devices: ParentChildDevice[];
@@ -76,6 +77,10 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
   const pairingCode = currentDevice?.pairingCode || '';
   const modelName = currentDevice?.deviceModelName || currentDevice?.telemetry?.deviceModelName || `Device ${currentDevice?.childId?.slice(0, 8) || 'Child'}`;
   const deviceLive = isDeviceLive(currentDevice);
+  const deviceLiveRef = useRef(deviceLive);
+  deviceLiveRef.current = deviceLive;
+  const modelNameRef = useRef(modelName);
+  modelNameRef.current = modelName;
 
   // Release the parent view's listeners and WebRTC session without stopping child capture.
   const cleanupStream = useCallback(() => {
@@ -132,7 +137,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
     setScreenData(null);
     setLastFrameTime(null);
     setFrameCounter(0);
-    if (!isDeviceLive(device)) {
+    if (!deviceLiveRef.current) {
       setConnectionState('offline');
       setStatusMessage('Child device offline or heartbeat stale. Retry when the child is online.');
       setIsWaitingForStream(false);
@@ -149,7 +154,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
         setIsWaitingForStream(true);
         setConnectionState('waiting');
         setStatusMessage(
-          `No live screen frame received from ${modelName} within 10 seconds. ` +
+          `No live screen frame received from ${modelNameRef.current} within 10 seconds. ` +
           'The child may be offline, signed out, or disconnected.'
         );
       }
@@ -176,7 +181,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
           data.frame.length === 0 ||
           !Number.isFinite(timestamp) ||
           frameAge < -5_000 ||
-          frameAge > 10_000
+          frameAge > SCREEN_FRAME_STALE_AFTER_MS
         ) {
           if (webrtcStreamActiveRef.current) return;
           if (hasReceivedStreamRef.current) {
@@ -217,7 +222,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
       pairingCode: code,
       isCancelled: () => streamSessionGenerationRef.current !== sessionGeneration,
       onStream: (remoteStream) => {
-        if (!isDeviceLive(currentDeviceRef.current)) {
+        if (!deviceLiveRef.current) {
           remoteStream.getTracks().forEach((track) => track.stop());
           return;
         }
@@ -265,18 +270,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
       console.warn('Screen share initialization exception:', err);
     });
 
-  }, [deviceLive, isMirroring, modelName, parentUid, cleanupStream]);
-
-  useEffect(() => {
-    if (deviceLive || !isMirroring) return;
-    cleanupStream();
-    setStreamSource('none');
-    setScreenData(null);
-    setLastFrameTime(null);
-    setIsWaitingForStream(false);
-    setConnectionState('offline');
-    setStatusMessage('Child device offline or heartbeat stale. Retry when the child is online.');
-  }, [deviceLive, isMirroring, cleanupStream]);
+  }, [isMirroring, parentUid, cleanupStream]);
 
   // Launch stream listening whenever current device or mirroring toggle changes
   useEffect(() => {
@@ -295,6 +289,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
     currentDevice?.childId,
     currentDevice?.pairingCode,
     currentDevice?.deviceId,
+    deviceLive,
     isMirroring,
     startStreamListening,
     cleanupStream,
@@ -404,7 +399,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
   }
 
   const frameAge = lastFrameTime === null ? Infinity : clockNow - lastFrameTime;
-  const isRtdbFrameFresh = frameAge >= -5_000 && frameAge <= 10_000;
+  const isRtdbFrameFresh = frameAge >= -5_000 && frameAge <= SCREEN_FRAME_STALE_AFTER_MS;
   const isWaitingForDisplay = deviceLive && (
     isWaitingForStream ||
     (streamSource === 'rtdb' && lastFrameTime !== null && !isRtdbFrameFresh)

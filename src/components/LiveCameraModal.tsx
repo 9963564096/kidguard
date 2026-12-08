@@ -23,6 +23,8 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
   const [heartbeatLive, setHeartbeatLive] = useState(() => isDeviceLive(device));
   const [retryTick, setRetryTick] = useState<number>(0);
 
+  const heartbeatLiveRef = useRef(heartbeatLive);
+  heartbeatLiveRef.current = heartbeatLive;
   const peerSessionRef = useRef<WebRTCSignalingSession | null>(null);
   const facingRef = useRef<'front' | 'back'>('back');
   const isSwitchingLensRef = useRef<boolean>(false);
@@ -180,6 +182,7 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
 
     const scheduleReconnect = (reason: string) => {
       if (!isMounted || isStoppedByParentRef.current) return;
+      if (reconnectTimerRef.current !== null) return;
       if (reconnectAttemptsRef.current >= 4) {
         setStatus(`Low signal / disconnected (${reason}). Tap Switch Lens or Live Camera to retry.`);
         return;
@@ -190,7 +193,6 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
           ? 1000
           : Math.min(3000 * (reconnectAttemptsRef.current - 1), 10000);
       setStatus(`Reconnecting (${reconnectAttemptsRef.current}/4)...`);
-      if (reconnectTimerRef.current !== null) return;
       reconnectTimerRef.current = window.setTimeout(() => {
         reconnectTimerRef.current = null;
         if (isMounted && !isStoppedByParentRef.current) {
@@ -274,7 +276,7 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
       pairingCode: device.pairingCode,
       mode,
       cameraFacing: facingRef.current,
-      isCancelled: () => !isMounted || isStoppedByParentRef.current || !heartbeatLive,
+      isCancelled: () => !isMounted || isStoppedByParentRef.current || !heartbeatLiveRef.current,
       onStream: (stream) => {
         if (!isMounted || isStoppedByParentRef.current) {
           stream.getTracks?.().forEach((t) => {

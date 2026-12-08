@@ -223,7 +223,7 @@ public class MediaProjectionForegroundService extends Service {
 
     private void onImageAvailable(ImageReader reader) {
         long now = System.currentTimeMillis();
-        if (stopping || now - lastFrameAt < FRAME_INTERVAL_MS) {
+        if (stopping || now - lastFrameAt < FRAME_INTERVAL_MS || frameWritePending.get()) {
             Image pending = reader.acquireLatestImage();
             if (pending != null) pending.close();
             return;

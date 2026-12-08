@@ -333,7 +333,7 @@ public class CameraForegroundService extends Service {
         return intent.getParcelableExtra(EXTRA_RESULT_DATA);
     }
 
-    private synchronized void startStreaming(Intent intent) {
+    private void startStreaming(Intent intent) {
         if (stopped) return;
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -490,12 +490,14 @@ public class CameraForegroundService extends Service {
         for (int i = 0; i < servers.length(); i++) {
             JSONObject server = servers.getJSONObject(i);
             Object urlsValue = server.opt("urls");
+            if (urlsValue == null || JSONObject.NULL.equals(urlsValue)) continue;
             JSONArray urls = urlsValue instanceof JSONArray ? (JSONArray) urlsValue : new JSONArray().put(urlsValue);
             String username = server.optString("username", "");
             String credential = server.optString("credential", "");
             for (int j = 0; j < urls.length(); j++) {
                 String url = urls.optString(j, "");
-                if (url.isEmpty()) continue;
+                if (url == null || url.trim().isEmpty() || "null".equalsIgnoreCase(url.trim())) continue;
+                url = url.trim();
                 PeerConnection.IceServer.Builder builder = PeerConnection.IceServer.builder(url);
                 if (!username.isEmpty()) builder.setUsername(username);
                 if (!credential.isEmpty()) builder.setPassword(credential);
@@ -698,19 +700,20 @@ public class CameraForegroundService extends Service {
             ((CameraVideoCapturer) capturer).switchCamera(new CameraVideoCapturer.CameraSwitchHandler() {
                 @Override public void onCameraSwitchDone(boolean isFrontCamera) {
                     cameraFacing = isFrontCamera ? "front" : "back";
+                    String switchedFacing = cameraFacing;
                     signalingExecutor.execute(() -> {
                         try {
                             if (database != null && code != null) {
                                 JSONObject update = new JSONObject();
-                                update.put("cameraFacing", cameraFacing);
+                                update.put("cameraFacing", switchedFacing);
                                 update.put("cameraSwitchedAt", System.currentTimeMillis());
-                                database.patch("devices/" + code + "/stream", update);
+                                database.patch(streamPath(), update);
                             }
                         } catch (Exception error) {
                             Log.e(TAG, "Unable to publish the active camera facing.", error);
                         }
                     });
-                    sendCameraSwitchStatus("camera_switched", null, commandId, cameraFacing);
+                    sendCameraSwitchStatus("camera_switched", null, commandId, switchedFacing);
                 }
                 @Override public void onCameraSwitchError(String errorDescription) {
                     sendCameraSwitchStatus(
@@ -754,7 +757,7 @@ public class CameraForegroundService extends Service {
         stopStreaming("error");
     }
 
-    private synchronized void stopStreaming(String finalStatus) {
+    private void stopStreaming(String finalStatus) {
         stopStreaming(finalStatus, true);
     }
 
