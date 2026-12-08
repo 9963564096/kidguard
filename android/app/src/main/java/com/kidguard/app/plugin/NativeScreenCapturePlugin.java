@@ -6,7 +6,10 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.Manifest;
 import android.media.projection.MediaProjectionManager;
+import android.net.Uri;
 import android.os.Build;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.util.Log;
 import androidx.activity.result.ActivityResult;
 import androidx.core.content.ContextCompat;
@@ -147,6 +150,90 @@ public class NativeScreenCapturePlugin extends Plugin {
         requestPermissionForAlias("audio", call, "audioPermissionResult");
     }
 
+    @PluginMethod
+    public void getBackgroundSetupStatus(PluginCall call) {
+        Context context = getContext();
+        PowerManager powerManager = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+        boolean locationGranted =
+                context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
+                        android.content.pm.PackageManager.PERMISSION_GRANTED ||
+                context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) ==
+                        android.content.pm.PackageManager.PERMISSION_GRANTED;
+        boolean locationAlwaysGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+                ? locationGranted
+                : context.checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) ==
+                        android.content.pm.PackageManager.PERMISSION_GRANTED;
+
+        JSObject result = new JSObject();
+        result.put(
+                "batteryOptimizationIgnored",
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+                        (powerManager != null && powerManager.isIgnoringBatteryOptimizations(context.getPackageName()))
+        );
+        result.put("cameraGranted", isPermissionGranted(context, Manifest.permission.CAMERA));
+        result.put("microphoneGranted", isPermissionGranted(context, Manifest.permission.RECORD_AUDIO));
+        result.put("locationAlwaysGranted", locationAlwaysGranted);
+        result.put(
+                "notificationsGranted",
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                        isPermissionGranted(context, Manifest.permission.POST_NOTIFICATIONS)
+        );
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void requestBatteryOptimizationExemption(PluginCall call) {
+        Context context = getContext();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            call.resolve();
+            return;
+        }
+
+        PowerManager powerManager = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+        if (powerManager != null &&
+                powerManager.isIgnoringBatteryOptimizations(context.getPackageName())) {
+            call.resolve();
+            return;
+        }
+
+        try {
+            Intent request = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    .setData(Uri.parse("package:" + context.getPackageName()));
+            getActivity().startActivity(request);
+            call.resolve();
+        } catch (RuntimeException requestError) {
+            try {
+                getActivity().startActivity(
+                        new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                );
+                call.resolve();
+            } catch (RuntimeException settingsError) {
+                settingsError.addSuppressed(requestError);
+                call.reject(
+                        "Unable to open Android battery optimization settings: " + settingsError.getMessage(),
+                        settingsError
+                );
+            }
+        }
+    }
+
+    @PluginMethod
+    public void openAppSettings(PluginCall call) {
+        try {
+            Intent settingsIntent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(Uri.parse("package:" + getContext().getPackageName()));
+            getActivity().startActivity(settingsIntent);
+            call.resolve();
+        } catch (RuntimeException error) {
+            call.reject("Unable to open KidGuard app settings: " + error.getMessage(), error);
+        }
+    }
+
+    private static boolean isPermissionGranted(Context context, String permission) {
+        return context.checkSelfPermission(permission) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
     @PermissionCallback
     private void audioPermissionResult(PluginCall call) {
         JSObject result = new JSObject();
@@ -275,6 +362,7 @@ public class NativeScreenCapturePlugin extends Plugin {
         serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_REFRESH_TOKEN, refreshToken);
         serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_API_KEY, apiKey);
         serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_DATABASE_URL, databaseURL);
+        putStringExtra(call, serviceIntent, HeartbeatForegroundService.EXTRA_ICE_SERVERS, "iceServers");
         try {
             HeartbeatForegroundService.setRecoveryEnabled(getContext(), true);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -324,6 +412,7 @@ public class NativeScreenCapturePlugin extends Plugin {
             .remove("t")
             .remove("rt")
             .remove("uid")
+            .remove("iceServers")
             .commit();
     }
 
@@ -352,8 +441,22 @@ public class NativeScreenCapturePlugin extends Plugin {
             call.reject("A valid camera facing is required.");
             return;
         }
+        String pairingCode = call.getString("pairingCode");
+        String normalizedPairingCode = pairingCode == null
+                ? ""
+                : pairingCode.trim().toUpperCase(Locale.ROOT);
+        if (!normalizedPairingCode.matches("[A-Z0-9_-]{4,128}")) {
+            call.reject("A valid pairing code is required to switch the camera.");
+            return;
+        }
+        if (!CameraForegroundService.isStreamingFor("camera", normalizedPairingCode)) {
+            call.reject("The camera stream is not active for this device.");
+            return;
+        }
         Intent serviceIntent = new Intent(getContext(), CameraForegroundService.class);
         serviceIntent.setAction(CameraForegroundService.ACTION_SWITCH_CAMERA);
+        serviceIntent.putExtra(CameraForegroundService.EXTRA_CODE, normalizedPairingCode);
+        serviceIntent.putExtra(CameraForegroundService.EXTRA_MODE, "camera");
         serviceIntent.putExtra(CameraForegroundService.EXTRA_CAMERA_FACING, cameraFacing);
         putStringExtra(call, serviceIntent, "commandId", "commandId");
         try {
@@ -374,7 +477,8 @@ public class NativeScreenCapturePlugin extends Plugin {
                 !isValidFirebaseUid(call.getString("uid")) ||
                 !hasText(call.getString("apiKey")) ||
                 !hasText(call.getString("databaseURL")) ||
-                !hasText(call.getString("refreshToken"))) {
+                !hasText(call.getString("refreshToken")) ||
+                !hasText(call.getString("iceServers"))) {
             call.reject("Authenticated screen-stream configuration is missing.");
             return;
         }
@@ -437,6 +541,7 @@ public class NativeScreenCapturePlugin extends Plugin {
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_API_KEY, "apiKey");
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_DATABASE_URL, "databaseURL");
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_REFRESH_TOKEN, "refreshToken");
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_ICE_SERVERS, "iceServers");
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 ContextCompat.startForegroundService(getContext(), serviceIntent);

@@ -23,6 +23,10 @@ class ParentWebRtcService {
   Timer? _cameraStreamTimeout;
   Timer? _screenStreamTimeout;
 
+  final Set<String> _cameraChildCandidateKeys = {};
+  final Set<String> _screenChildCandidateKeys = {};
+  final Set<String> _audioChildCandidateKeys = {};
+
   bool _isCameraConnecting = false;
   bool _isCameraConnected = false;
   bool _isScreenConnecting = false;
@@ -97,6 +101,7 @@ class ParentWebRtcService {
       await stopCameraStream(cleanDeviceId);
 
       _cameraPeerConnection = await createPeerConnection(_rtcConfiguration);
+      _cameraChildCandidateKeys.clear();
 
       // Handle incoming remote video track from child device
       _cameraPeerConnection!.onTrack = (RTCTrackEvent event) {
@@ -207,7 +212,7 @@ class ParentWebRtcService {
       // Start polling for Child's SDP answer & ICE candidates
       _startCameraAnswerListener(cleanDeviceId);
       _cameraStreamTimeout?.cancel();
-      _cameraStreamTimeout = Timer(const Duration(seconds: 12), _expireCameraStream);
+      _cameraStreamTimeout = Timer(const Duration(seconds: 30), _expireCameraStream);
       return true;
     } catch (e) {
       _isCameraConnecting = false;
@@ -245,16 +250,25 @@ class ParentWebRtcService {
 
           // Ingest child ICE candidates
           final childCandidates = streamNode['childCandidates'] as Map<String, dynamic>?;
-          if (childCandidates != null) {
-            for (final candItem in childCandidates.values) {
+          if (childCandidates != null &&
+              _cameraPeerConnection?.signalingState ==
+                  RTCSignalingState.RTCSignalingStateStable) {
+            for (final entry in childCandidates.entries) {
+              final candItem = entry.value;
               if (candItem is Map<String, dynamic>) {
                 final cand = candItem['candidate'] as String?;
                 final mid = candItem['sdpMid'] as String?;
                 final idx = candItem['sdpMLineIndex'] as int?;
                 if (cand != null) {
-                  await _cameraPeerConnection!.addCandidate(
-                    RTCIceCandidate(cand, mid, idx),
-                  );
+                  if (!_cameraChildCandidateKeys.add(entry.key)) continue;
+                  try {
+                    await _cameraPeerConnection!.addCandidate(
+                      RTCIceCandidate(cand, mid, idx),
+                    );
+                  } catch (_) {
+                    _cameraChildCandidateKeys.remove(entry.key);
+                    rethrow;
+                  }
                 }
               }
             }
@@ -350,6 +364,7 @@ class ParentWebRtcService {
       await stopScreenMirror(cleanDeviceId);
 
       _screenPeerConnection = await createPeerConnection(_rtcConfiguration);
+      _screenChildCandidateKeys.clear();
 
       _screenPeerConnection!.onTrack = (RTCTrackEvent event) {
         if (event.streams.isNotEmpty) {
@@ -446,7 +461,7 @@ class ParentWebRtcService {
 
       _startScreenAnswerListener(cleanDeviceId);
       _screenStreamTimeout?.cancel();
-      _screenStreamTimeout = Timer(const Duration(seconds: 12), _expireScreenStream);
+      _screenStreamTimeout = Timer(const Duration(seconds: 30), _expireScreenStream);
       return true;
     } catch (e) {
       _isScreenConnecting = false;
@@ -482,16 +497,25 @@ class ParentWebRtcService {
           }
 
           final childCandidates = screenNode['childCandidates'] as Map<String, dynamic>?;
-          if (childCandidates != null) {
-            for (final candItem in childCandidates.values) {
+          if (childCandidates != null &&
+              _screenPeerConnection?.signalingState ==
+                  RTCSignalingState.RTCSignalingStateStable) {
+            for (final entry in childCandidates.entries) {
+              final candItem = entry.value;
               if (candItem is Map<String, dynamic>) {
                 final cand = candItem['candidate'] as String?;
                 final mid = candItem['sdpMid'] as String?;
                 final idx = candItem['sdpMLineIndex'] as int?;
                 if (cand != null) {
-                  await _screenPeerConnection!.addCandidate(
-                    RTCIceCandidate(cand, mid, idx),
-                  );
+                  if (!_screenChildCandidateKeys.add(entry.key)) continue;
+                  try {
+                    await _screenPeerConnection!.addCandidate(
+                      RTCIceCandidate(cand, mid, idx),
+                    );
+                  } catch (_) {
+                    _screenChildCandidateKeys.remove(entry.key);
+                    rethrow;
+                  }
                 }
               }
             }
@@ -562,6 +586,24 @@ class ParentWebRtcService {
       await stopAudioStream(cleanDeviceId);
 
       _audioPeerConnection = await createPeerConnection(_rtcConfiguration);
+      _audioChildCandidateKeys.clear();
+      _audioPeerConnection!.onTrack = (_) {
+        _isAudioConnected = true;
+        _isAudioConnecting = false;
+        onStreamStateChanged?.call();
+      };
+      _audioPeerConnection!.onConnectionState = (RTCPeerConnectionState state) {
+        if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+          _isAudioConnected = true;
+          _isAudioConnecting = false;
+        } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
+            state == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected ||
+            state == RTCPeerConnectionState.RTCPeerConnectionStateClosed) {
+          _isAudioConnected = false;
+          _isAudioConnecting = false;
+        }
+        onStreamStateChanged?.call();
+      };
 
       try {
         await _audioPeerConnection!.addTransceiver(
@@ -606,8 +648,6 @@ class ParentWebRtcService {
       );
 
       _startAudioAnswerListener(cleanDeviceId);
-      _isAudioConnected = true;
-      _isAudioConnecting = false;
       onStreamStateChanged?.call();
       return true;
     } catch (e) {
@@ -637,6 +677,31 @@ class ParentWebRtcService {
               await _audioPeerConnection!.setRemoteDescription(
                 RTCSessionDescription(sdp, type),
               );
+            }
+          }
+
+          final childCandidates = audioNode['childCandidates'] as Map<String, dynamic>?;
+          if (childCandidates != null &&
+              _audioPeerConnection?.signalingState ==
+                  RTCSignalingState.RTCSignalingStateStable) {
+            for (final entry in childCandidates.entries) {
+              final candidateData = entry.value;
+              if (candidateData is Map<String, dynamic>) {
+                final candidate = candidateData['candidate'] as String?;
+                final mid = candidateData['sdpMid'] as String?;
+                final index = candidateData['sdpMLineIndex'] as int?;
+                if (candidate != null) {
+                  if (!_audioChildCandidateKeys.add(entry.key)) continue;
+                  try {
+                    await _audioPeerConnection!.addCandidate(
+                      RTCIceCandidate(candidate, mid, index),
+                    );
+                  } catch (_) {
+                    _audioChildCandidateKeys.remove(entry.key);
+                    rethrow;
+                  }
+                }
+              }
             }
           }
         }

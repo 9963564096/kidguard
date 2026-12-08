@@ -58,7 +58,7 @@ import {
   syncDeviceName
 } from './services/firebase';
 import { getPeerConfiguration, startChildWebRTCSession, startChildScreenShareSession } from './services/webrtc';
-import { NativeScreenCapture } from './services/nativeScreenCapture';
+import { NativeBackgroundSetupStatus, NativeScreenCapture } from './services/nativeScreenCapture';
 import { pushNotif } from './services/notifPipeline';
 import { ref, update, get, onValue } from 'firebase/database';
 import { ParentChildDevice, ConsoleNavSection, DeviceTelemetryData } from './types';
@@ -114,6 +114,9 @@ export const sendRemoteControlCommand = async (
     sentBy: parentUid,
     ack: false,
     acknowledged: false,
+    status: 'pending',
+    error: null,
+    lastError: null,
     requestedAt: Date.now(),
   }));
 };
@@ -215,6 +218,8 @@ const AppContent: React.FC = () => {
     return saved === 'parent' || saved === 'child' ? saved : null;
   });
   const [rememberRole, setRememberRole] = useState<boolean>(true);
+  const [backgroundSetupStatus, setBackgroundSetupStatus] =
+    useState<NativeBackgroundSetupStatus | null>(null);
 
   const [emailInput, setEmailInput] = useState<string>('');
   const [passwordInput, setPasswordInput] = useState<string>('');
@@ -239,6 +244,38 @@ const AppContent: React.FC = () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (
+      selectedRole !== 'child' ||
+      Capacitor.getPlatform() !== 'android' ||
+      !Capacitor.isPluginAvailable('NativeScreenCapture')
+    ) {
+      setBackgroundSetupStatus(null);
+      return;
+    }
+
+    let active = true;
+    const refreshStatus = async () => {
+      try {
+        const status = await NativeScreenCapture.getBackgroundSetupStatus();
+        if (active) setBackgroundSetupStatus(status);
+      } catch (error) {
+        console.error('[KidGuard] Failed to read Android setup status:', error);
+        if (active) showToast('Unable to check Android setup status.');
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void refreshStatus();
+    };
+
+    void refreshStatus();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [selectedRole, showToast]);
 
   // ----------------------------------------------------
   // Parent Console State
@@ -338,6 +375,39 @@ const AppContent: React.FC = () => {
     if (!selectedDeviceId) return liveDevices[0];
     return liveDevices.find((d) => d.childId === selectedDeviceId) || liveDevices[0];
   }, [liveDevices, selectedDeviceId]);
+  const [commandFeedback, setCommandFeedback] = useState<{
+    command: string;
+    status: string;
+    error?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    const deviceId = selectedDevice?.deviceId || selectedDevice?.childId || selectedDevice?.pairingCode;
+    if (selectedRole !== 'parent' || !database || !deviceId) {
+      setCommandFeedback(null);
+      return;
+    }
+
+    return onValue(ref(database, `devices/${deviceId.trim().toUpperCase()}/control`), (snapshot) => {
+      const control = snapshot.val();
+      if (!control?.cmd) {
+        setCommandFeedback(null);
+        return;
+      }
+
+      const status = String(
+        control.status === 'pending' && control.ack
+          ? 'acknowledged'
+          : control.status || (control.ack ? 'acknowledged' : 'pending')
+      );
+      const error = control.error || control.lastError;
+      setCommandFeedback({
+        command: String(control.cmd),
+        status,
+        error: typeof error === 'string' && error.trim() ? error : undefined,
+      });
+    });
+  }, [selectedRole, selectedDevice?.deviceId, selectedDevice?.childId, selectedDevice?.pairingCode]);
 
   const setSelectedDevice = useCallback((device: ParentChildDevice | null) => {
     setSelectedDeviceId(device ? device.childId : null);
@@ -544,6 +614,8 @@ const AppContent: React.FC = () => {
         if (childSessionStoppedRef.current) return;
         const credentials = await getNativeStreamingCredentials();
         if (!active || childSessionStoppedRef.current) return;
+        const rtcConfiguration = await getPeerConfiguration();
+        if (!active || childSessionStoppedRef.current) return;
         await NativeScreenCapture.startHeartbeatService({
           deviceId: childHardwareId,
           pairingCode,
@@ -553,6 +625,7 @@ const AppContent: React.FC = () => {
           refreshToken: credentials.refreshToken,
           apiKey: credentials.apiKey,
           databaseURL: credentials.databaseURL,
+          iceServers: JSON.stringify(rtcConfiguration.iceServers),
         });
       } catch (error) {
         console.error('[KidGuard] Failed to start native heartbeat service:', error);
@@ -1018,6 +1091,7 @@ const AppContent: React.FC = () => {
           !cameraVideoSenderRef.current
         ) {
           await NativeScreenCapture.switchCamera({
+            pairingCode: childHardwareId,
             cameraFacing: nextFacing === 'user' ? 'front' : 'back',
           });
           cameraFacingRef.current = nextFacing;
@@ -1365,6 +1439,7 @@ const AppContent: React.FC = () => {
           const nextFacing = requestedFacing ||
             (cameraFacingRef.current === 'user' ? 'environment' : 'user');
           await NativeScreenCapture.switchCamera({
+            pairingCode: childHardwareId,
             cameraFacing: nextFacing === 'user' ? 'front' : 'back',
             commandId: String(val.commandId || val.id || ''),
           });
@@ -1402,6 +1477,31 @@ const AppContent: React.FC = () => {
         showToast('Call logs sync triggered');
       } else if (cmd === 'syncLocation') {
         void runChildTelemetrySync(true);
+        if ('geolocation' in navigator) {
+          navigator.geolocation.getCurrentPosition(
+            (pos) => {
+              if (childSessionStoppedRef.current) return;
+              const lat = Number(pos.coords.latitude.toFixed(6));
+              const lng = Number(pos.coords.longitude.toFixed(6));
+              const acc = Math.round(pos.coords.accuracy || 5);
+              const spd = Number((pos.coords.speed ? pos.coords.speed * 3.6 : 0).toFixed(1));
+              const ts = pos.timestamp || Date.now();
+              void pushData(childHardwareId, 'location', {
+                lat,
+                lng,
+                latitude: lat,
+                longitude: lng,
+                acc,
+                accuracy: acc,
+                speed: spd,
+                address: `Real GPS Fix: ${lat.toFixed(4)}°, ${lng.toFixed(4)}° (±${acc}m)`,
+                timestamp: ts,
+              }).catch(() => {});
+            },
+            (err) => console.warn('[KidGuard] Remote location fix failed:', err.message),
+            { enableHighAccuracy: true, timeout: 15000, maximumAge: 5000 }
+          );
+        }
         showToast('GPS location fix requested');
       }
 
@@ -1423,7 +1523,15 @@ const AppContent: React.FC = () => {
       unregisterCleanup();
       unsubscribe();
     };
-  }, [childHardwareId, selectedRole, cameraStreamActive, handleSwitchCameraFast, runChildTelemetrySync, showToast]);
+  }, [
+    childHardwareId,
+    childParentUid,
+    selectedRole,
+    cameraStreamActive,
+    handleSwitchCameraFast,
+    runChildTelemetrySync,
+    showToast,
+  ]);
 
   // Hardware Battery API
   useEffect(() => {
@@ -1681,10 +1789,13 @@ const AppContent: React.FC = () => {
           if (childSessionStoppedRef.current) return;
           const credentials = await getNativeStreamingCredentials();
           if (!active || childSessionStoppedRef.current) return;
+          const rtcConfiguration = await getPeerConfiguration();
+          if (!active || childSessionStoppedRef.current) return;
           const result = await NativeScreenCapture.startCapture({
             ...credentials,
             pairingCode: childHardwareId,
             parentUid: childParentUid || '',
+            iceServers: JSON.stringify(rtcConfiguration.iceServers),
           });
           if (!screenCaptureDesiredRef.current && result.started) {
             await NativeScreenCapture.stopCapture();
@@ -2337,6 +2448,91 @@ const AppContent: React.FC = () => {
             </div>
           </div>
 
+          {Capacitor.getPlatform() === 'android' &&
+            Capacitor.isPluginAvailable('NativeScreenCapture') && (
+              <section className="bg-white rounded-3xl p-5 sm:p-6 border border-[#E4E9E5] shadow-xs">
+                <div className="mb-4">
+                  <h3 className="text-sm font-black text-[#1D302B]">Background & permission setup</h3>
+                  <p className="text-xs text-[#71807B] mt-1">
+                    These Android settings require your approval. Check them again after system updates.
+                  </p>
+                </div>
+
+                <div className="space-y-2 mb-4">
+                  {[
+                    ['Battery optimization exemption', backgroundSetupStatus?.batteryOptimizationIgnored],
+                    ['Camera permission', backgroundSetupStatus?.cameraGranted],
+                    ['Microphone permission', backgroundSetupStatus?.microphoneGranted],
+                    ['Location allowed all the time', backgroundSetupStatus?.locationAlwaysGranted],
+                    ['Notification permission', backgroundSetupStatus?.notificationsGranted],
+                  ].map(([label, granted]) => (
+                    <div
+                      key={String(label)}
+                      className="flex items-center justify-between gap-3 text-xs bg-[#F8FAF9] px-3 py-2.5 rounded-xl border border-[#E8ECE9]"
+                    >
+                      <span className="text-[#52615B]">{label}</span>
+                      <span className={`font-bold ${granted ? 'text-[#0A9B70]' : 'text-amber-700'}`}>
+                        {granted === undefined ? 'Checking…' : granted ? 'Allowed' : 'Needs attention'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <button
+                    onClick={async () => {
+                      try {
+                        await NativeScreenCapture.requestBatteryOptimizationExemption();
+                      } catch (error) {
+                        console.error('[KidGuard] Failed to open battery optimization prompt:', error);
+                        showToast('Unable to open battery optimization settings.');
+                      }
+                    }}
+                    className="flex-1 py-2.5 rounded-xl bg-[#0A9B70] text-white text-xs font-bold hover:bg-[#087957] transition-colors"
+                  >
+                    Exclude from battery optimization
+                  </button>
+                  <button
+                    onClick={async () => {
+                      try {
+                        const streaming = await NativeScreenCapture.requestStreamingPermissions();
+                        const notifications = await NativeScreenCapture.requestCameraNotificationPermission();
+                        const status = await NativeScreenCapture.getBackgroundSetupStatus();
+                        setBackgroundSetupStatus(status);
+                        if (!streaming.granted || !notifications.granted) {
+                          showToast('Some permissions were not granted.');
+                        }
+                      } catch (error) {
+                        console.error('[KidGuard] Failed to request setup permissions:', error);
+                        showToast('Unable to request app permissions.');
+                      }
+                    }}
+                    className="flex-1 py-2.5 rounded-xl bg-white text-[#1D302B] text-xs font-bold border border-[#D7DFDA] hover:bg-[#F8FAF9] transition-colors"
+                  >
+                    Grant camera, mic & notifications
+                  </button>
+                  <button
+                    onClick={async () => {
+                      try {
+                        await NativeScreenCapture.openAppSettings();
+                      } catch (error) {
+                        console.error('[KidGuard] Failed to open app settings:', error);
+                        showToast('Unable to open KidGuard app settings.');
+                      }
+                    }}
+                    className="flex-1 py-2.5 rounded-xl bg-white text-[#1D302B] text-xs font-bold border border-[#D7DFDA] hover:bg-[#F8FAF9] transition-colors"
+                  >
+                    Review location & auto-start
+                  </button>
+                </div>
+                <p className="text-[11px] text-[#71807B] mt-3">
+                  Choose “Unrestricted” (or “No restrictions”) under Battery if offered. In App Info, set Location to
+                  “Allow all the time” if available. Xiaomi, OnePlus, and some other phones have a separate Auto-start
+                  or Background activity switch; its location and name vary.
+                </p>
+              </section>
+            )}
+
           <div className="bg-white rounded-3xl p-6 sm:p-8 border border-[#E4E9E5] shadow-xl text-center space-y-5">
             <div className="w-20 h-20 rounded-full bg-emerald-50 text-[#0A9B70] flex items-center justify-center mx-auto border-4 border-emerald-100/50">
               <Shield className="w-10 h-10" />
@@ -2597,6 +2793,36 @@ const AppContent: React.FC = () => {
             onOpenAddChild={() => setIsAddChildModalOpen(true)}
             deviceCount={liveDevices.length}
           />
+
+          {commandFeedback && (
+            <div
+              role="status"
+              className={`flex items-start gap-3 rounded-xl border px-4 py-3 text-sm ${
+                commandFeedback.status === 'failed' || commandFeedback.error
+                  ? 'border-rose-200 bg-rose-50 text-rose-900'
+                  : commandFeedback.status === 'pending'
+                  ? 'border-amber-200 bg-amber-50 text-amber-900'
+                  : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+              }`}
+            >
+              {commandFeedback.status === 'failed' || commandFeedback.error ? (
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              ) : commandFeedback.status === 'pending' ? (
+                <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin" />
+              ) : (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+              )}
+              <div>
+                <p className="font-bold">
+                  {commandFeedback.command}: {commandFeedback.status}
+                </p>
+                {commandFeedback.error && <p className="mt-1 text-xs">{commandFeedback.error}</p>}
+                {commandFeedback.status === 'accepted' && !commandFeedback.error && (
+                  <p className="mt-1 text-xs">Android accepted the service-start request; this does not confirm the stream is active.</p>
+                )}
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="bg-white rounded-2xl p-4 border border-[#E4E9E5] flex items-center justify-between">

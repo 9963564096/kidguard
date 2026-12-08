@@ -106,6 +106,8 @@ public class CameraForegroundService extends Service {
     private volatile boolean stopped;
     private volatile boolean starting;
     private volatile boolean remoteDescriptionSet;
+    private volatile String lastRemoteOfferSdp = "";
+    private volatile String pendingRemoteOfferSdp = "";
     private volatile long lastStreamStatusUpdateAt;
     private FirebaseRtdbRestClient database;
     private PeerConnectionFactory factory;
@@ -186,8 +188,13 @@ public class CameraForegroundService extends Service {
         }
         if (intent != null && ACTION_SWITCH_CAMERA.equals(intent.getAction())) {
             String requestedFacing = intent.getStringExtra(EXTRA_CAMERA_FACING);
+            String requestedCode = intent.getStringExtra(EXTRA_CODE);
             String commandId = intent.getStringExtra("commandId");
-            if (stopped || (!starting && !(capturer instanceof CameraVideoCapturer))) {
+            if (!"camera".equals(intent.getStringExtra(EXTRA_MODE)) ||
+                    code == null ||
+                    !code.equals(requestedCode) ||
+                    stopped ||
+                    (!starting && !(capturer instanceof CameraVideoCapturer))) {
                 sendCameraSwitchStatus("camera_switch_error", "Camera stream is not active.", commandId, null);
                 if (!starting && peerConnection == null) stopSelf(startId);
                 return START_NOT_STICKY;
@@ -208,6 +215,8 @@ public class CameraForegroundService extends Service {
 
         stopped = false;
         remoteDescriptionSet = false;
+        lastRemoteOfferSdp = "";
+        pendingRemoteOfferSdp = "";
         receivedCandidates.clear();
         lastCommandId = "";
         code = intent.getStringExtra(EXTRA_CODE);
@@ -470,22 +479,7 @@ public class CameraForegroundService extends Service {
             if (stopped) return;
             sendStatus("started", null);
 
-            peerConnection.createOffer(new SdpObserver() {
-                @Override public void onCreateSuccess(SessionDescription offer) {
-                    if (stopped) return;
-                    peerConnection.setLocalDescription(new SdpObserver() {
-                        @Override public void onCreateSuccess(SessionDescription sdp) {}
-                        @Override public void onSetSuccess() {
-                            signalingExecutor.execute(() -> publishOffer(offer));
-                        }
-                        @Override public void onCreateFailure(String error) { fail(error); }
-                        @Override public void onSetFailure(String error) { fail(error); }
-                    }, offer);
-                }
-                @Override public void onSetSuccess() {}
-                @Override public void onCreateFailure(String error) { fail(error); }
-                @Override public void onSetFailure(String error) { fail(error); }
-            }, new MediaConstraints());
+            sendStatus("waiting_for_offer", null);
             scheduleSignalingPoll();
         } catch (Exception error) {
             Log.e(TAG, "Native WebRTC startup failed.", error);
@@ -584,32 +578,6 @@ public class CameraForegroundService extends Service {
         }
     }
 
-    private void publishOffer(SessionDescription offer) {
-        if (stopped || database == null) return;
-        try {
-            JSONObject payload = new JSONObject();
-            payload.put("type", offer.type.canonicalForm());
-            payload.put("sdp", offer.description);
-            payload.put("initiator", uid);
-            payload.put("parentUid", parentUid);
-            payload.put("deviceId", code);
-            long now = System.currentTimeMillis();
-            payload.put("timestamp", now);
-            JSONObject update = new JSONObject();
-            update.put("offer", payload);
-            update.put("answer", JSONObject.NULL);
-            update.put("childCandidates", JSONObject.NULL);
-            update.put("status", "active");
-            update.put("updatedAt", now);
-            update.put("parentUid", parentUid);
-            update.put("deviceId", code);
-            database.patch(streamPath(), update);
-            lastStreamStatusUpdateAt = now;
-        } catch (Exception error) {
-            fail("Unable to publish the WebRTC offer.");
-        }
-    }
-
     private void publishCandidate(IceCandidate candidate) {
         if (stopped || database == null) return;
         try {
@@ -636,17 +604,11 @@ public class CameraForegroundService extends Service {
         try {
             JSONObject stream = database.get(streamPath());
             if (stream != null) {
-                JSONObject answer = stream.optJSONObject("answer");
-                if (!remoteDescriptionSet && answer != null && answer.has("sdp")) {
-                    String type = answer.optString("type", "answer");
-                    SessionDescription.Type sdpType = SessionDescription.Type.fromCanonicalForm(type);
-                    SessionDescription remote = new SessionDescription(sdpType, answer.getString("sdp"));
-                    peerConnection.setRemoteDescription(new SdpObserver() {
-                        @Override public void onCreateSuccess(SessionDescription sdp) {}
-                        @Override public void onSetSuccess() { remoteDescriptionSet = true; }
-                        @Override public void onCreateFailure(String error) { fail(error); }
-                        @Override public void onSetFailure(String error) { fail(error); }
-                    }, remote);
+                JSONObject offer = stream.optJSONObject("offer");
+                if (offer != null && offer.has("sdp")) {
+                    answerRemoteOffer(
+                            offer.optString("sdp", ""),
+                            offer.optString("type", "offer"));
                 }
                 JSONObject candidates = stream.optJSONObject("parentCandidates");
                 if (candidates != null && remoteDescriptionSet) {
@@ -714,12 +676,6 @@ public class CameraForegroundService extends Service {
                     if ("switchCamera".equalsIgnoreCase(name)) {
                         switchCamera(command.optString("cameraFacing", cameraFacing), commandId);
                     }
-                    if ("startStream".equalsIgnoreCase(name) || "startCamera".equalsIgnoreCase(name) ||
-                            "startAudio".equalsIgnoreCase(name) ||
-                            "startAudioStream".equalsIgnoreCase(name) ||
-                            "startScreenShare".equalsIgnoreCase(name)) {
-                        restartOfferForNewParent();
-                    }
                 }
             }
         } catch (Exception error) {
@@ -729,29 +685,68 @@ public class CameraForegroundService extends Service {
         if (!stopped) scheduleSignalingPoll();
     }
 
-    private void restartOfferForNewParent() {
+    private void answerRemoteOffer(String sdp, String type) {
         PeerConnection connection = peerConnection;
-        if (connection == null || connection.signalingState() != PeerConnection.SignalingState.STABLE) return;
+        if (connection == null || stopped || sdp.isEmpty() ||
+                sdp.equals(lastRemoteOfferSdp) || sdp.equals(pendingRemoteOfferSdp) ||
+                connection.signalingState() != PeerConnection.SignalingState.STABLE) return;
 
+        pendingRemoteOfferSdp = sdp;
         remoteDescriptionSet = false;
         receivedCandidates.clear();
-        MediaConstraints constraints = new MediaConstraints();
-        constraints.mandatory.add(new MediaConstraints.KeyValuePair("IceRestart", "true"));
-        connection.createOffer(new SdpObserver() {
-            @Override public void onCreateSuccess(SessionDescription offer) {
-                connection.setLocalDescription(new SdpObserver() {
-                    @Override public void onCreateSuccess(SessionDescription sdp) {}
-                    @Override public void onSetSuccess() {
-                        signalingExecutor.execute(() -> publishOffer(offer));
+        SessionDescription offer = new SessionDescription(
+                SessionDescription.Type.fromCanonicalForm(type),
+                sdp);
+        connection.setRemoteDescription(new SdpObserver() {
+            @Override public void onCreateSuccess(SessionDescription description) {}
+            @Override public void onSetSuccess() {
+                remoteDescriptionSet = true;
+                lastRemoteOfferSdp = sdp;
+                connection.createAnswer(new SdpObserver() {
+                    @Override public void onCreateSuccess(SessionDescription answer) {
+                        if (stopped) return;
+                        connection.setLocalDescription(new SdpObserver() {
+                            @Override public void onCreateSuccess(SessionDescription description) {}
+                            @Override public void onSetSuccess() {
+                                signalingExecutor.execute(() -> publishAnswer(answer, sdp));
+                            }
+                            @Override public void onCreateFailure(String error) { fail(error); }
+                            @Override public void onSetFailure(String error) { fail(error); }
+                        }, answer);
                     }
+                    @Override public void onSetSuccess() {}
                     @Override public void onCreateFailure(String error) { fail(error); }
                     @Override public void onSetFailure(String error) { fail(error); }
-                }, offer);
+                }, new MediaConstraints());
             }
-            @Override public void onSetSuccess() {}
             @Override public void onCreateFailure(String error) { fail(error); }
             @Override public void onSetFailure(String error) { fail(error); }
-        }, constraints);
+        }, offer);
+    }
+
+    private void publishAnswer(SessionDescription answer, String answeredOfferSdp) {
+        if (stopped || database == null || !answeredOfferSdp.equals(pendingRemoteOfferSdp)) return;
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("type", answer.type.canonicalForm());
+            payload.put("sdp", answer.description);
+            payload.put("answeredAt", System.currentTimeMillis());
+            payload.put("parentUid", parentUid);
+            payload.put("deviceId", code);
+            long now = System.currentTimeMillis();
+            JSONObject update = new JSONObject();
+            update.put("answer", payload);
+            update.put("status", "active");
+            update.put("updatedAt", now);
+            update.put("parentUid", parentUid);
+            update.put("deviceId", code);
+            database.patch(streamPath(), update);
+            pendingRemoteOfferSdp = "";
+            lastStreamStatusUpdateAt = now;
+        } catch (Exception error) {
+            pendingRemoteOfferSdp = "";
+            fail("Unable to publish the WebRTC answer: " + error.getMessage());
+        }
     }
 
     private void switchCamera(String requestedFacing, String commandId) {
@@ -959,6 +954,9 @@ public class CameraForegroundService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         sendStatus("task_removed", null);
+        if (isRestartableMode(mode)) {
+            restartSavedStream(this, mode);
+        }
         super.onTaskRemoved(rootIntent);
     }
 

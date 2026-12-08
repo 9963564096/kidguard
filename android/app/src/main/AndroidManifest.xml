@@ -54,8 +54,9 @@
         <!-- 1. Location & Telemetry Foreground Service (API 34 Type: location) -->
         <service
             android:name=".service.LocationForegroundService"
-            android:enabled="false"
+            android:enabled="true"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="location" />
 
         <!-- 2. Accessibility Service for App Blocker & Web Filtering -->
@@ -146,7 +147,7 @@
             android:name=".service.KidGuardNotifListener"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
             android:exported="true"
-            android:enabled="false">
+            android:enabled="true">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>

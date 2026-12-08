@@ -34,7 +34,7 @@ export interface NativeStreamingOptions {
   apiKey: string;
   databaseURL: string;
   refreshToken: string;
-  iceServers?: string;
+  iceServers: string;
   cameraFacing?: string;
 }
 
@@ -47,9 +47,11 @@ export interface NativeHeartbeatOptions {
   refreshToken: string;
   apiKey: string;
   databaseURL: string;
+  iceServers?: string;
 }
 
 export interface NativeSwitchCameraOptions {
+  pairingCode: string;
   cameraFacing: 'front' | 'back';
   commandId?: string;
 }
@@ -60,10 +62,21 @@ export interface NativeActiveStreams {
   screen: boolean;
 }
 
+export interface NativeBackgroundSetupStatus {
+  batteryOptimizationIgnored: boolean;
+  cameraGranted: boolean;
+  microphoneGranted: boolean;
+  locationAlwaysGranted: boolean;
+  notificationsGranted: boolean;
+}
+
 interface NativeScreenCapturePlugin {
   requestCameraNotificationPermission(): Promise<{ granted: boolean }>;
   requestStreamingPermissions(): Promise<{ granted: boolean }>;
   requestAudioPermission(): Promise<{ granted: boolean }>;
+  getBackgroundSetupStatus(): Promise<NativeBackgroundSetupStatus>;
+  requestBatteryOptimizationExemption(): Promise<void>;
+  openAppSettings(): Promise<void>;
   startHeartbeatService(options: NativeHeartbeatOptions): Promise<void>;
   stopHeartbeatService(): Promise<void>;
   stopAllChildServices(): Promise<void>;
