@@ -29,6 +29,7 @@ export interface NativeCameraServiceStatus {
 
 export interface NativeStreamingOptions {
   pairingCode: string;
+  parentUid?: string;
   uid: string;
   apiKey: string;
   databaseURL: string;

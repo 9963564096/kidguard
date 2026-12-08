@@ -19,7 +19,8 @@ class AudioStreamService {
 
   bool _isTransmitting = false;
   int _sampleRate = 44100;
-  String _currentPairingCode = '';
+  String _currentDeviceId = '';
+  String _parentUid = '';
   String? _lastError;
 
   void Function(bool isTransmitting)? onStateChanged;
@@ -36,11 +37,15 @@ class AudioStreamService {
   String? get lastError => _lastError;
 
   /// Starts real hardware microphone audio transmission
-  Future<bool> startAudioStream({required String pairingCode}) async {
-    _currentPairingCode = pairingCode.trim();
+  Future<bool> startAudioStream({
+    required String deviceId,
+    required String parentUid,
+  }) async {
+    _currentDeviceId = deviceId.trim();
+    _parentUid = parentUid;
 
     try {
-      await stopAudioStream(_currentPairingCode);
+      await stopAudioStream(_currentDeviceId);
 
       // 1. Capture real physical microphone stream
       final mediaConstraints = <String, dynamic>{
@@ -73,7 +78,7 @@ class AudioStreamService {
 
       // 3. Update RTDB status
       await _rtdbClient.updatePath(
-        'devices/$_currentPairingCode/audio',
+        'devices/$_currentDeviceId/audio',
         {
           'status': 'transmitting',
           'isTransmitting': true,
@@ -81,6 +86,8 @@ class AudioStreamService {
           'codec': 'opus',
           'source': 'hardware_mic',
           'startedAt': DateTime.now().millisecondsSinceEpoch,
+          'parentUid': _parentUid,
+          'deviceId': _currentDeviceId,
         },
       );
 
@@ -90,7 +97,7 @@ class AudioStreamService {
         text: 'One-way background microphone relay active',
       );
 
-      _startAudioSignaling(_currentPairingCode);
+      _startAudioSignaling(_currentDeviceId);
       onStateChanged?.call(true);
       return true;
     } catch (e) {
@@ -101,12 +108,12 @@ class AudioStreamService {
     }
   }
 
-  void _startAudioSignaling(String pairingCode) {
+  void _startAudioSignaling(String deviceId) {
     _signalingSubscription?.cancel();
     _iceSubscription?.cancel();
 
     final db = FirebaseDatabase.instance;
-    final audioRef = db.ref('devices/$pairingCode/audio');
+    final audioRef = db.ref('devices/$deviceId/audio');
 
     // 1. Listen for SDP Offers/Answers
     _signalingSubscription = audioRef.onValue.listen((event) async {
@@ -133,6 +140,8 @@ class AudioStreamService {
                   'type': createdAnswer.type,
                   'sdp': createdAnswer.sdp,
                   'answeredAt': ServerValue.timestamp,
+                  'parentUid': _parentUid,
+                  'deviceId': _currentDeviceId,
                 }
               });
             } catch (e) {
@@ -144,7 +153,7 @@ class AudioStreamService {
     });
 
     // 2. Listen for Parent ICE Candidates
-    _iceSubscription = db.ref('devices/$pairingCode/audio/parentCandidates').onChildAdded.listen((event) async {
+    _iceSubscription = db.ref('devices/$deviceId/audio/parentCandidates').onChildAdded.listen((event) async {
       final candidateData = event.snapshot.value;
       if (candidateData is Map && _peerConnection != null) {
         try {
@@ -162,18 +171,21 @@ class AudioStreamService {
     // 3. Generate and push Child ICE Candidates
     _peerConnection!.onIceCandidate = (candidate) async {
       if (candidate.candidate != null) {
-        await db.ref('devices/$pairingCode/audio/childCandidates').push().set({
+        await db.ref('devices/$deviceId/audio/childCandidates').push().set({
           'candidate': candidate.candidate,
           'sdpMid': candidate.sdpMid,
           'sdpMLineIndex': candidate.sdpMLineIndex,
           'timestamp': ServerValue.timestamp,
+          'parentUid': _parentUid,
+          'deviceId': _currentDeviceId,
         });
       }
     };
   }
 
   /// Stops physical microphone streaming
-  Future<bool> stopAudioStream(String pairingCode) async {
+  Future<bool> stopAudioStream(String deviceId) async {
+    if (deviceId.isNotEmpty) _currentDeviceId = deviceId.trim();
     _isTransmitting = false;
     _signalingSubscription?.cancel();
     _iceSubscription?.cancel();
@@ -193,13 +205,15 @@ class AudioStreamService {
         _peerConnection = null;
       }
 
-      if (pairingCode.isNotEmpty) {
+      if (_currentDeviceId.isNotEmpty) {
         await _rtdbClient.updatePath(
-          'devices/$pairingCode/audio',
+          'devices/$_currentDeviceId/audio',
           {
             'status': 'standby',
             'isTransmitting': false,
             'stoppedAt': DateTime.now().millisecondsSinceEpoch,
+            'parentUid': _parentUid,
+            'deviceId': _currentDeviceId,
           },
         );
       }
@@ -211,15 +225,15 @@ class AudioStreamService {
     }
   }
 
-  Future<bool> toggleAudioStream(String pairingCode) async {
+  Future<bool> toggleAudioStream(String deviceId, {required String parentUid}) async {
     if (_isTransmitting) {
-      return await stopAudioStream(pairingCode);
+      return await stopAudioStream(deviceId);
     } else {
-      return await startAudioStream(pairingCode: pairingCode);
+      return await startAudioStream(deviceId: deviceId, parentUid: parentUid);
     }
   }
 
   void dispose() {
-    stopAudioStream(_currentPairingCode);
+    stopAudioStream(_currentDeviceId);
   }
 }

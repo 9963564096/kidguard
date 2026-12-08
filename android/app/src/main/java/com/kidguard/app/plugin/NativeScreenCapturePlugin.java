@@ -182,6 +182,7 @@ public class NativeScreenCapturePlugin extends Plugin {
         serviceIntent.setAction(CameraForegroundService.ACTION_START);
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_CODE, "pairingCode");
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_UID, "uid");
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_PARENT_UID, "parentUid");
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_API_KEY, "apiKey");
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_DATABASE_URL, "databaseURL");
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_REFRESH_TOKEN, "refreshToken");
@@ -432,6 +433,7 @@ public class NativeScreenCapturePlugin extends Plugin {
         serviceIntent.putExtra(CameraForegroundService.EXTRA_CODE,
                 call.getString("pairingCode").trim().toUpperCase(Locale.ROOT));
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_UID, "uid");
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_PARENT_UID, "parentUid");
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_API_KEY, "apiKey");
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_DATABASE_URL, "databaseURL");
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_REFRESH_TOKEN, "refreshToken");

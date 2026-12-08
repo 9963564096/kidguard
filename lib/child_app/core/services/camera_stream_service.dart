@@ -17,7 +17,8 @@ class CameraStreamService {
   bool _isStreaming = false;
   String _cameraFacing = 'back'; // 'back' | 'front'
   bool _isMicMuted = false;
-  String _currentPairingCode = '';
+  String _currentDeviceId = '';
+  String _parentUid = '';
   String? _lastError;
 
   void Function(bool isStreaming)? onStreamStateChanged;
@@ -37,15 +38,17 @@ class CameraStreamService {
 
   /// Starts real hardware camera feed and establishes WebRTC signaling
   Future<bool> startStream({
-    required String pairingCode,
+    required String deviceId,
+    required String parentUid,
     String cameraFacing = 'back',
   }) async {
-    _currentPairingCode = pairingCode.trim();
+    _currentDeviceId = deviceId.trim();
+    _parentUid = parentUid;
     _cameraFacing = cameraFacing;
 
     try {
       // 1. Release any existing stream
-      await stopStream(_currentPairingCode);
+      await stopStream(_currentDeviceId);
 
       // 2. Request real device camera and microphone hardware tracks
       final mediaConstraints = <String, dynamic>{
@@ -79,14 +82,16 @@ class CameraStreamService {
 
       // Handle ICE Candidates from physical device
       _peerConnection!.onIceCandidate = (RTCIceCandidate candidate) async {
-        if (_currentPairingCode.isEmpty) return;
+        if (_currentDeviceId.isEmpty) return;
         final candidateData = {
           'candidate': candidate.candidate,
           'sdpMid': candidate.sdpMid,
           'sdpMLineIndex': candidate.sdpMLineIndex,
+          'parentUid': _parentUid,
+          'deviceId': _currentDeviceId,
         };
         await _rtdbClient.updatePath(
-          'devices/$_currentPairingCode/stream/childCandidates/${DateTime.now().millisecondsSinceEpoch}',
+          'devices/$_currentDeviceId/stream/childCandidates/${DateTime.now().millisecondsSinceEpoch}',
           candidateData,
         );
       };
@@ -94,13 +99,15 @@ class CameraStreamService {
       // 4. Update status in RTDB
       _isStreaming = true;
       await _rtdbClient.updatePath(
-        'devices/$_currentPairingCode/stream',
+        'devices/$_currentDeviceId/stream',
         {
           'status': 'active',
           'cameraFacing': _cameraFacing,
           'micMuted': _isMicMuted,
           'signalingReady': true,
           'startedAt': DateTime.now().millisecondsSinceEpoch,
+          'parentUid': _parentUid,
+          'deviceId': _currentDeviceId,
         },
       );
 
@@ -127,10 +134,10 @@ class CameraStreamService {
   void _startSignalingListener() {
     _signalingPollTimer?.cancel();
     _signalingPollTimer = Timer.periodic(const Duration(milliseconds: 1500), (_) async {
-      if (!_isStreaming || _currentPairingCode.isEmpty || _peerConnection == null) return;
+      if (!_isStreaming || _currentDeviceId.isEmpty || _peerConnection == null) return;
 
       try {
-        final streamNode = await _rtdbClient.getPath('devices/$_currentPairingCode/stream');
+        final streamNode = await _rtdbClient.getPath('devices/$_currentDeviceId/stream');
         if (streamNode is Map<String, dynamic>) {
           // Check for incoming offer from Parent Console
           final offer = streamNode['offer'] as Map<String, dynamic>?;
@@ -149,11 +156,13 @@ class CameraStreamService {
               await _peerConnection!.setLocalDescription(createdAnswer);
 
               await _rtdbClient.updatePath(
-                'devices/$_currentPairingCode/stream/answer',
+                'devices/$_currentDeviceId/stream/answer',
                 {
                   'type': createdAnswer.type,
                   'sdp': createdAnswer.sdp,
                   'answeredAt': DateTime.now().millisecondsSinceEpoch,
+                  'parentUid': _parentUid,
+                  'deviceId': _currentDeviceId,
                 },
               );
             }
@@ -182,9 +191,10 @@ class CameraStreamService {
 
   /// Switches camera between front and back physical lenses
   Future<bool> switchCamera({
-    required String pairingCode,
+    required String deviceId,
     String? preferredFacing,
   }) async {
+    _currentDeviceId = deviceId.trim();
     _cameraFacing = preferredFacing ?? (_cameraFacing == 'front' ? 'back' : 'front');
 
     if (_localStream != null) {
@@ -196,15 +206,20 @@ class CameraStreamService {
 
     if (_isStreaming) {
       await _rtdbClient.updatePath(
-        'devices/$pairingCode/stream',
-        {'cameraFacing': _cameraFacing},
+        'devices/$_currentDeviceId/stream',
+        {
+          'cameraFacing': _cameraFacing,
+          'parentUid': _parentUid,
+          'deviceId': _currentDeviceId,
+        },
       );
     }
     return true;
   }
 
   /// Toggles microphone audio track
-  Future<bool> toggleAudioMute(String pairingCode) async {
+  Future<bool> toggleAudioMute(String deviceId) async {
+    _currentDeviceId = deviceId.trim();
     _isMicMuted = !_isMicMuted;
 
     if (_localStream != null) {
@@ -215,15 +230,20 @@ class CameraStreamService {
 
     if (_isStreaming) {
       await _rtdbClient.updatePath(
-        'devices/$pairingCode/stream',
-        {'micMuted': _isMicMuted},
+        'devices/$_currentDeviceId/stream',
+        {
+          'micMuted': _isMicMuted,
+          'parentUid': _parentUid,
+          'deviceId': _currentDeviceId,
+        },
       );
     }
     return true;
   }
 
   /// Stops camera stream, releases hardware tracks, and updates RTDB
-  Future<bool> stopStream(String pairingCode) async {
+  Future<bool> stopStream(String deviceId) async {
+    if (deviceId.isNotEmpty) _currentDeviceId = deviceId.trim();
     _isStreaming = false;
     _signalingPollTimer?.cancel();
     _signalingPollTimer = null;
@@ -244,12 +264,14 @@ class CameraStreamService {
         _peerConnection = null;
       }
 
-      if (pairingCode.isNotEmpty) {
+      if (_currentDeviceId.isNotEmpty) {
         await _rtdbClient.updatePath(
-          'devices/$pairingCode/stream',
+          'devices/$_currentDeviceId/stream',
           {
             'status': 'stopped',
             'stoppedAt': DateTime.now().millisecondsSinceEpoch,
+            'parentUid': _parentUid,
+            'deviceId': _currentDeviceId,
           },
         );
       }
@@ -267,6 +289,6 @@ class CameraStreamService {
   }
 
   void dispose() {
-    stopStream(_currentPairingCode);
+    stopStream(_currentDeviceId);
   }
 }

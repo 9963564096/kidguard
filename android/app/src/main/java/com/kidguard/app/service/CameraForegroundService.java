@@ -70,6 +70,7 @@ public class CameraForegroundService extends Service {
     public static final String EXTRA_STATUS = "status";
     public static final String EXTRA_CODE = "pairingCode";
     public static final String EXTRA_UID = "uid";
+    public static final String EXTRA_PARENT_UID = "parentUid";
     public static final String EXTRA_API_KEY = "apiKey";
     public static final String EXTRA_DATABASE_URL = "databaseURL";
     public static final String EXTRA_REFRESH_TOKEN = "refreshToken";
@@ -100,6 +101,7 @@ public class CameraForegroundService extends Service {
     private String mode;
     private String cameraFacing;
     private String uid;
+    private String parentUid;
     private volatile String lastCommandId = "";
     private volatile boolean stopped;
     private volatile boolean starting;
@@ -210,6 +212,8 @@ public class CameraForegroundService extends Service {
         lastCommandId = "";
         code = intent.getStringExtra(EXTRA_CODE);
         uid = intent.getStringExtra(EXTRA_UID);
+        parentUid = intent.getStringExtra(EXTRA_PARENT_UID);
+        if (parentUid == null) parentUid = "";
         mode = intent.getStringExtra(EXTRA_MODE);
         cameraFacing = intent.getStringExtra(EXTRA_CAMERA_FACING);
         String refreshToken = intent.getStringExtra(EXTRA_REFRESH_TOKEN);
@@ -307,6 +311,7 @@ public class CameraForegroundService extends Service {
         JSONObject config = new JSONObject();
         config.put(EXTRA_CODE, intent.getStringExtra(EXTRA_CODE));
         config.put(EXTRA_UID, intent.getStringExtra(EXTRA_UID));
+        config.put(EXTRA_PARENT_UID, intent.getStringExtra(EXTRA_PARENT_UID));
         config.put(EXTRA_API_KEY, intent.getStringExtra(EXTRA_API_KEY));
         config.put(EXTRA_DATABASE_URL, intent.getStringExtra(EXTRA_DATABASE_URL));
         config.put(EXTRA_REFRESH_TOKEN, intent.getStringExtra(EXTRA_REFRESH_TOKEN));
@@ -349,6 +354,7 @@ public class CameraForegroundService extends Service {
         restored.setAction(ACTION_START);
         restored.putExtra(EXTRA_CODE, config.getString(EXTRA_CODE));
         restored.putExtra(EXTRA_UID, config.getString(EXTRA_UID));
+        restored.putExtra(EXTRA_PARENT_UID, config.getString(EXTRA_PARENT_UID));
         restored.putExtra(EXTRA_API_KEY, config.getString(EXTRA_API_KEY));
         restored.putExtra(EXTRA_DATABASE_URL, config.getString(EXTRA_DATABASE_URL));
         restored.putExtra(EXTRA_REFRESH_TOKEN, config.getString(EXTRA_REFRESH_TOKEN));
@@ -453,6 +459,8 @@ public class CameraForegroundService extends Service {
             JSONObject initialState = new JSONObject();
             initialState.put("status", "active");
             initialState.put("mode", mode);
+            initialState.put("parentUid", parentUid);
+            initialState.put("deviceId", code);
             long now = System.currentTimeMillis();
             initialState.put("startedAt", now);
             initialState.put("updatedAt", now);
@@ -583,6 +591,8 @@ public class CameraForegroundService extends Service {
             payload.put("type", offer.type.canonicalForm());
             payload.put("sdp", offer.description);
             payload.put("initiator", uid);
+            payload.put("parentUid", parentUid);
+            payload.put("deviceId", code);
             long now = System.currentTimeMillis();
             payload.put("timestamp", now);
             JSONObject update = new JSONObject();
@@ -591,6 +601,8 @@ public class CameraForegroundService extends Service {
             update.put("childCandidates", JSONObject.NULL);
             update.put("status", "active");
             update.put("updatedAt", now);
+            update.put("parentUid", parentUid);
+            update.put("deviceId", code);
             database.patch(streamPath(), update);
             lastStreamStatusUpdateAt = now;
         } catch (Exception error) {
@@ -605,6 +617,8 @@ public class CameraForegroundService extends Service {
             value.put("candidate", candidate.sdp);
             value.put("sdpMid", candidate.sdpMid);
             value.put("sdpMLineIndex", candidate.sdpMLineIndex);
+            value.put("parentUid", parentUid);
+            value.put("deviceId", code);
             database.put(streamPath() + "/childCandidates/" +
                     (System.currentTimeMillis() + candidateSequence.incrementAndGet()), value);
         } catch (Exception error) {
@@ -654,6 +668,8 @@ public class CameraForegroundService extends Service {
                 JSONObject status = new JSONObject();
                 status.put("status", "active");
                 status.put("updatedAt", now);
+                status.put("parentUid", parentUid);
+                status.put("deviceId", code);
                 database.patch(streamPath(), status);
                 lastStreamStatusUpdateAt = now;
             }
@@ -672,7 +688,9 @@ public class CameraForegroundService extends Service {
                             "startCamera".equalsIgnoreCase(name))) ||
                         ("audio".equals(mode) && (
                             "stopAudio".equalsIgnoreCase(name) ||
-                            "startAudio".equalsIgnoreCase(name))) ||
+                            "stopAudioStream".equalsIgnoreCase(name) ||
+                            "startAudio".equalsIgnoreCase(name) ||
+                            "startAudioStream".equalsIgnoreCase(name))) ||
                         ("screen".equals(mode) && (
                             "stopScreenShare".equalsIgnoreCase(name) ||
                             "startScreenShare".equalsIgnoreCase(name)));
@@ -683,10 +701,13 @@ public class CameraForegroundService extends Service {
                     ack.put("acknowledged", true);
                     ack.put("ack", true);
                     ack.put("executedAt", System.currentTimeMillis());
+                    ack.put("parentUid", parentUid);
+                    ack.put("deviceId", code);
                     database.patch("devices/" + code + "/control", ack);
                     if ("stopStream".equalsIgnoreCase(name) ||
                             "stopScreenShare".equalsIgnoreCase(name) ||
-                            "stopAudio".equalsIgnoreCase(name)) {
+                            "stopAudio".equalsIgnoreCase(name) ||
+                            "stopAudioStream".equalsIgnoreCase(name)) {
                         stopStreaming("stopped");
                         return;
                     }
@@ -694,7 +715,9 @@ public class CameraForegroundService extends Service {
                         switchCamera(command.optString("cameraFacing", cameraFacing), commandId);
                     }
                     if ("startStream".equalsIgnoreCase(name) || "startCamera".equalsIgnoreCase(name) ||
-                            "startAudio".equalsIgnoreCase(name) || "startScreenShare".equalsIgnoreCase(name)) {
+                            "startAudio".equalsIgnoreCase(name) ||
+                            "startAudioStream".equalsIgnoreCase(name) ||
+                            "startScreenShare".equalsIgnoreCase(name)) {
                         restartOfferForNewParent();
                     }
                 }
@@ -837,6 +860,8 @@ public class CameraForegroundService extends Service {
                 JSONObject status = new JSONObject();
                 status.put("status", finalStatus);
                 status.put("stoppedAt", System.currentTimeMillis());
+                status.put("parentUid", parentUid);
+                status.put("deviceId", code);
                 status.put("offer", JSONObject.NULL);
                 status.put("answer", JSONObject.NULL);
                 status.put("childCandidates", JSONObject.NULL);

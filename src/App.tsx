@@ -10,7 +10,6 @@ import {
   Mail,
   Copy,
   Check,
-  RefreshCw,
   Radio,
   Wifi,
   Delete,
@@ -28,7 +27,6 @@ import {
 import {
   auth,
   database,
-  bindChildUid,
   ensureAuthenticatedUser,
   isEmailPasswordUser,
   waitForAuthInitialization,
@@ -111,6 +109,8 @@ export const sendRemoteControlCommand = async (
     id: commandId,
     commandId,
     ...(extraPayload || {}),
+    parentUid,
+    deviceId: deviceId.trim().toUpperCase(),
     sentBy: parentUid,
     ack: false,
     acknowledged: false,
@@ -161,15 +161,6 @@ class ConsoleErrorBoundary extends Component<{ children: ReactNode }, ErrorBound
     return this.props.children;
   }
 }
-
-const generatePairingCode = (): string => {
-  const chars = '0123456789ABCDEFGHJKLMNPQRSTUVWXYZ';
-  let code = '';
-  for (let i = 0; i < 6; i++) {
-    code += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return `FG-${code}`;
-};
 
 const normalizeDeviceCode = (dev: ParentChildDevice): string =>
   (dev.deviceId || dev.pairingCode || dev.childId || '')
@@ -425,6 +416,7 @@ const AppContent: React.FC = () => {
   const [pairingCode, setPairingCode] = useState<string>('');
   const [childHardwareId, setChildHardwareId] = useState<string>('');
   const [childParentUid, setChildParentUid] = useState<string>('');
+  const pairingCodeOwnerUidRef = useRef<string | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
   const lastTelemetryPushRef = useRef<number>(0);
   const childSessionStoppedRef = useRef(false);
@@ -502,18 +494,32 @@ const AppContent: React.FC = () => {
   const [childScreenStatus, setChildScreenStatus] = useState<string>('');
 
   useEffect(() => {
+    if (selectedRole !== 'child' || !currentUser) {
+      pairingCodeOwnerUidRef.current = null;
+      setPairingCode('');
+      return;
+    }
+    if (pairingCodeOwnerUidRef.current !== currentUser.uid) {
+      pairingCodeOwnerUidRef.current = currentUser.uid;
+      setPairingCode('');
+    }
+  }, [selectedRole, currentUser?.uid]);
+
+  useEffect(() => {
     if (selectedRole !== 'child' || !currentUser || !auth || !childHardwareId || pairingCode) return;
     let active = true;
     getOrCreateChildPairingCode(currentUser.uid, childHardwareId, deviceModel).then((code) => {
       if (!active) return;
-      const finalCode = code || generatePairingCode();
-      setPairingCode(finalCode);
+      setPairingCode(code);
       syncDeviceName(childHardwareId, deviceModel).catch(() => {});
+    }).catch((error: unknown) => {
+      console.error('[KidGuard] Failed to restore the account pairing code:', error);
+      showToast('Unable to load this account’s permanent pairing code.');
     });
     return () => {
       active = false;
     };
-  }, [selectedRole, currentUser?.uid, childHardwareId, deviceModel, pairingCode]);
+  }, [selectedRole, currentUser?.uid, childHardwareId, deviceModel, pairingCode, showToast]);
 
   useEffect(() => {
     if (selectedRole === 'child' && childHardwareId) {
@@ -598,11 +604,30 @@ const AppContent: React.FC = () => {
 
   useEffect(() => {
     if (selectedRole !== 'child' || !database || !childHardwareId || !pairingCode) return;
+    let active = true;
+    const restorePairingState = async () => {
+      const deviceSnap = await get(ref(database, `devices/${childHardwareId}`));
+      const device = deviceSnap.val();
+      const parentUid = typeof device?.parentUid === 'string' ? device.parentUid : '';
+      if (!active || !parentUid) return;
+      setChildParentUid(parentUid);
+      const parentChildSnap = await get(
+        ref(database, `parents/${parentUid}/children/${childHardwareId}`)
+      );
+      if (!active) return;
+      if (!parentChildSnap.exists()) {
+        console.warn('[KidGuard] Device has a parentUid but no matching parent child record.');
+      }
+    };
+    void restorePairingState().catch((error: unknown) => {
+      console.error('[KidGuard] Failed to restore child pairing state:', error);
+    });
     const unsubscribe = onValue(ref(database, `devices/${childHardwareId}/parentUid`), (snap) => {
-      setChildParentUid(snap.val() || '');
+      setChildParentUid(typeof snap.val() === 'string' ? snap.val() : '');
     });
     const unregisterCleanup = registerChildSessionCleanup(() => unsubscribe());
     return () => {
+      active = false;
       unregisterCleanup();
       unsubscribe();
     };
@@ -660,12 +685,9 @@ const AppContent: React.FC = () => {
   );
 
   useEffect(() => {
-    if (selectedRole !== 'child' || !currentUser || childHardwareId) return;
-    const savedDeviceId = localStorage.getItem('kidguard_device_id')?.trim();
-    const validSavedId = savedDeviceId && /^DEV_[A-Z0-9_-]{4,128}$/i.test(savedDeviceId);
-    const deviceId = validSavedId
-      ? savedDeviceId.toUpperCase()
-      : `DEV_${currentUser.uid.slice(0, 8)}`.toUpperCase();
+    if (selectedRole !== 'child' || !currentUser) return;
+    const deviceId = `DEV_${currentUser.uid.toUpperCase()}`;
+    if (childHardwareId === deviceId) return;
     localStorage.setItem('kidguard_device_id', deviceId);
     setChildHardwareId(deviceId);
   }, [selectedRole, currentUser?.uid, childHardwareId]);
@@ -1088,6 +1110,8 @@ const AppContent: React.FC = () => {
           try {
             await update(ref(database, `devices/${childHardwareId}/stream`), {
               cameraFacing: nextFacing === 'user' ? 'front' : 'back',
+              parentUid: childParentUid || null,
+              deviceId: childHardwareId,
               updatedAt: Date.now(),
             });
           } catch (error) {
@@ -1196,6 +1220,7 @@ const AppContent: React.FC = () => {
           await NativeScreenCapture.startAudioService({
             ...credentials,
             pairingCode: childHardwareId,
+            parentUid: childParentUid || '',
             iceServers: JSON.stringify(rtcConfiguration.iceServers),
           });
         } catch (error) {
@@ -1280,7 +1305,10 @@ const AppContent: React.FC = () => {
         stopNativeScreenCapture();
         stopCachedScreenStream();
         setChildScreenStatus('');
-        await stopStreamNode(childHardwareId, 'screen', () => !active || childSessionStoppedRef.current).catch(() => {});
+        await stopStreamNode(childHardwareId, 'screen', () => !active || childSessionStoppedRef.current, {
+          parentUid: childParentUid || null,
+          deviceId: childHardwareId,
+        }).catch(() => {});
         showToast('Screen Mirroring stopped');
       } else if (cmd === 'startCamera' || cmd === 'startStream') {
         const requestedFacing =
@@ -1305,15 +1333,23 @@ const AppContent: React.FC = () => {
         cameraStartRequestedRef.current = false;
         stopNativeCameraService();
         setCameraStreamActive(false);
-        await stopStreamNode(childHardwareId, 'camera', () => !active || childSessionStoppedRef.current).catch(() => {});
+        await stopStreamNode(childHardwareId, 'camera', () => !active || childSessionStoppedRef.current, {
+          parentUid: childParentUid || null,
+          deviceId: childHardwareId,
+        }).catch(() => {});
         showToast('Live stream stopped');
-      } else if (cmd === 'startAudio') {
+      } else if (String(cmd).toLowerCase() === 'startaudio' ||
+                 String(cmd).toLowerCase() === 'startaudiostream') {
         setAudioStreamActive(true);
         showToast('Parent started Live Audio stream');
-      } else if (cmd === 'stopAudio') {
+      } else if (String(cmd).toLowerCase() === 'stopaudio' ||
+                 String(cmd).toLowerCase() === 'stopaudiostream') {
         stopNativeAudioService();
         setAudioStreamActive(false);
-        await stopStreamNode(childHardwareId, 'audio', () => !active || childSessionStoppedRef.current).catch(() => {});
+        await stopStreamNode(childHardwareId, 'audio', () => !active || childSessionStoppedRef.current, {
+          parentUid: childParentUid || null,
+          deviceId: childHardwareId,
+        }).catch(() => {});
         showToast('Live Audio stream stopped');
       } else if (cmd === 'switchCamera') {
         const requestedFacing: 'environment' | 'user' | undefined =
@@ -1370,7 +1406,11 @@ const AppContent: React.FC = () => {
       }
 
       if (active && !childSessionStoppedRef.current) {
-        await ackCmd(childHardwareId, () => !active || childSessionStoppedRef.current).catch(() => {});
+        await ackCmd(
+          childHardwareId,
+          () => !active || childSessionStoppedRef.current,
+          { parentUid: childParentUid, deviceId: childHardwareId }
+        ).catch(() => {});
       }
     });
     const unregisterCleanup = registerChildSessionCleanup(() => {
@@ -1481,6 +1521,7 @@ const AppContent: React.FC = () => {
         await NativeScreenCapture.startCameraService({
           ...credentials,
           pairingCode: childHardwareId,
+          parentUid: childParentUid || '',
           cameraFacing: cameraFacingRef.current === 'user' ? 'front' : 'back',
           iceServers: JSON.stringify(rtcConfiguration.iceServers),
         });
@@ -1488,6 +1529,7 @@ const AppContent: React.FC = () => {
       }
 
       const session = await startChildWebRTCSession(childHardwareId, {
+        parentUid: childParentUid || undefined,
         onStream: async (stream) => {
           if (!active) {
             stream.getTracks().forEach((track) => track.stop());
@@ -1642,6 +1684,7 @@ const AppContent: React.FC = () => {
           const result = await NativeScreenCapture.startCapture({
             ...credentials,
             pairingCode: childHardwareId,
+            parentUid: childParentUid || '',
           });
           if (!screenCaptureDesiredRef.current && result.started) {
             await NativeScreenCapture.stopCapture();
@@ -1708,6 +1751,7 @@ const AppContent: React.FC = () => {
 
       const session = await startChildScreenShareSession(childHardwareId, {
         existingStream: streamToUse,
+        parentUid: childParentUid || undefined,
         isCancelled: () => !active || childSessionStoppedRef.current,
         onStream: () => {},
         onStatusChange: (status) => {
@@ -1918,6 +1962,8 @@ const AppContent: React.FC = () => {
         status: next ? 'streaming' : 'stopped',
         isSharing: next,
         fps: screenFps,
+        parentUid: childParentUid || null,
+        deviceId: childHardwareId,
         updatedAt: Date.now(),
       }).catch(() => {});
     }
@@ -1940,6 +1986,8 @@ const AppContent: React.FC = () => {
       update(ref(database, `devices/${childHardwareId}/stream`), {
         status: next ? 'active' : 'stopped',
         cameraFacing: cameraFacing === 'user' ? 'front' : 'back',
+        parentUid: childParentUid || null,
+        deviceId: childHardwareId,
         updatedAt: Date.now(),
       }).catch(() => {});
     }
@@ -1958,56 +2006,6 @@ const AppContent: React.FC = () => {
     setCopied(true);
     showToast(`Pairing code ${pairingCode} copied`);
     setTimeout(() => setCopied(false), 2000);
-  };
-
-  const handleGenerateNewCode = async () => {
-    if (!currentUser) {
-      showToast('Please sign in first to regenerate code');
-      return;
-    }
-    const user = await ensureAuthenticatedUser();
-    if (user.uid !== currentUser.uid) throw new Error('Authenticated user changed before regenerating the pairing code.');
-    const newCode = generatePairingCode();
-    const resolvedName = detectDeviceName() || deviceModel;
-    if (database) {
-      await bindChildUid(newCode, user.uid);
-      const stableSnap = await get(ref(database, `devices/${childHardwareId}`));
-      const parentUid = stableSnap.val()?.parentUid || '';
-      const now = Date.now();
-      await update(ref(database, `devices/${newCode}`), {
-        deviceId: childHardwareId,
-        childId: childHardwareId,
-        childUid: user.uid,
-        parentUid: parentUid || null,
-        pairingCode: newCode,
-        deviceName: resolvedName,
-        deviceModelName: resolvedName,
-        status: 'pending',
-        online: true,
-        ts: now,
-        updatedAt: now,
-      });
-      await update(ref(database), {
-        [`user_pairing_codes/${currentUser.uid}`]: newCode,
-        [`devices/${newCode}/deviceId`]: childHardwareId,
-        [`devices/${newCode}/childId`]: childHardwareId,
-        [`devices/${newCode}/childUid`]: user.uid,
-        [`devices/${newCode}/parentUid`]: parentUid || null,
-        [`devices/${newCode}/pairingCode`]: newCode,
-        [`devices/${newCode}/deviceName`]: resolvedName,
-        [`devices/${newCode}/deviceModelName`]: resolvedName,
-        [`devices/${newCode}/status`]: 'pending',
-        [`devices/${newCode}/online`]: true,
-        [`devices/${newCode}/ts`]: now,
-        [`devices/${newCode}/updatedAt`]: now,
-        [`devices/${childHardwareId}/pairingCode`]: newCode,
-        ...(parentUid ? {
-          [`parents/${parentUid}/children/${childHardwareId}/pairingCode`]: newCode,
-        } : {}),
-      });
-    }
-    setPairingCode(newCode);
-    showToast(`Fresh binding code generated: ${newCode}`);
   };
 
   const handlePairChild = async (code: string, modelName: string) => {
@@ -2310,14 +2308,6 @@ const AppContent: React.FC = () => {
               </div>
 
               <div className="flex items-center gap-2">
-                <button
-                  onClick={handleGenerateNewCode}
-                  className="bg-white/10 hover:bg-white/20 text-white px-2.5 py-1 rounded-lg text-xs flex items-center gap-1"
-                >
-                  <RefreshCw className="w-3 h-3" />
-                  <span>Regenerate</span>
-                </button>
-
                 <button
                   onClick={handleCopyPairingCode}
                   className="inline-flex items-center gap-1.5 bg-white/10 hover:bg-white/20 active:scale-95 transition-all text-white px-3 py-1 rounded-lg border border-white/15 text-xs font-mono"

@@ -181,20 +181,6 @@ class PairingDisplayScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: 32),
 
-                // Manual Refresh Button
-                TextButton.icon(
-                  onPressed: () => viewModel.generateNewPairingCode(),
-                  icon: const Icon(Icons.refresh_rounded, size: 18, color: Color(0xFF0A9B70)),
-                  label: const Text(
-                    'Regenerate Code',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: Color(0xFF0A9B70),
-                      fontSize: 13,
-                    ),
-                  ),
-                ),
-                
                 const SizedBox(height: 48),
 
                 // Hardware attributes summary

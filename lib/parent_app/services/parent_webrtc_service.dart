@@ -81,11 +81,11 @@ class ParentWebRtcService {
 
   /// Connects to Child Camera stream via real WebRTC signaling
   Future<bool> startCameraStream({
-    required String pairingCode,
+    required String deviceId,
     String cameraFacing = 'back',
   }) async {
-    final cleanCode = pairingCode.trim();
-    if (cleanCode.isEmpty) return false;
+    final cleanDeviceId = deviceId.trim();
+    if (cleanDeviceId.isEmpty) return false;
 
     _isCameraConnecting = true;
     _currentCameraFacing = cameraFacing;
@@ -94,7 +94,7 @@ class ParentWebRtcService {
 
     try {
       await initializeRenderers();
-      await stopCameraStream(cleanCode);
+      await stopCameraStream(cleanDeviceId);
 
       _cameraPeerConnection = await createPeerConnection(_rtcConfiguration);
 
@@ -128,11 +128,13 @@ class ParentWebRtcService {
       _cameraPeerConnection!.onIceCandidate = (RTCIceCandidate candidate) async {
         final now = DateTime.now().millisecondsSinceEpoch;
         await _rtdbClient.updatePath(
-          'devices/$cleanCode/stream/parentCandidates/$now',
+          'devices/$cleanDeviceId/stream/parentCandidates/$now',
           {
             'candidate': candidate.candidate,
             'sdpMid': candidate.sdpMid,
             'sdpMLineIndex': candidate.sdpMLineIndex,
+            'parentUid': parentUid,
+            'deviceId': cleanDeviceId,
           },
         );
       };
@@ -157,46 +159,53 @@ class ParentWebRtcService {
       await _cameraPeerConnection!.setLocalDescription(offer);
 
       // 0. Pre-emptively clear any stale signaling state to prevent "Signaling off-path" sync errors
-      await _rtdbClient.updatePath('devices/$cleanCode/stream', {
+      await _rtdbClient.updatePath('devices/$cleanDeviceId/stream', {
         'offer': null,
         'answer': null,
         'childCandidates': null,
         'parentCandidates': null,
         'status': 'initializing',
+        'parentUid': parentUid,
+        'deviceId': cleanDeviceId,
       });
 
-      // 1. Publish offer to RTDB at `/devices/{cleanCode}/stream/offer`
+      // 1. Publish offer to RTDB at `/devices/{deviceId}/stream/offer`
       await _rtdbClient.updatePath(
-        'devices/$cleanCode/stream',
+        'devices/$cleanDeviceId/stream',
         {
           'offer': {
             'type': offer.type,
             'sdp': offer.sdp,
             'cameraFacing': _currentCameraFacing,
             'initiator': parentUid,
+            'parentUid': parentUid,
+            'deviceId': cleanDeviceId,
             'timestamp': DateTime.now().millisecondsSinceEpoch,
           },
           'answer': null,
           'status': 'offer_created',
+          'parentUid': parentUid,
+          'deviceId': cleanDeviceId,
         },
       );
 
       // Trigger child device camera start via control command
       final now = DateTime.now().millisecondsSinceEpoch;
       await _rtdbClient.updatePath(
-        'devices/$cleanCode/control',
+        'devices/$cleanDeviceId/control',
         {
           'command': 'startStream',
           'cameraFacing': _currentCameraFacing,
           'commandId': 'cmd_${now}_cam',
           'parentUid': parentUid,
+          'deviceId': cleanDeviceId,
           'requestedAt': now,
           'acknowledged': false,
         },
       );
 
       // Start polling for Child's SDP answer & ICE candidates
-      _startCameraAnswerListener(cleanCode);
+      _startCameraAnswerListener(cleanDeviceId);
       _cameraStreamTimeout?.cancel();
       _cameraStreamTimeout = Timer(const Duration(seconds: 12), _expireCameraStream);
       return true;
@@ -210,13 +219,13 @@ class ParentWebRtcService {
     }
   }
 
-  void _startCameraAnswerListener(String pairingCode) {
+  void _startCameraAnswerListener(String deviceId) {
     _cameraSignalingTimer?.cancel();
     _cameraSignalingTimer = Timer.periodic(const Duration(milliseconds: 1200), (_) async {
       if (_cameraPeerConnection == null) return;
 
       try {
-        final streamNode = await _rtdbClient.getPath('devices/$pairingCode/stream');
+        final streamNode = await _rtdbClient.getPath('devices/$deviceId/stream');
         if (streamNode is Map<String, dynamic>) {
           final answer = streamNode['answer'] as Map<String, dynamic>?;
 
@@ -256,17 +265,18 @@ class ParentWebRtcService {
   }
 
   /// Switches camera between front and back lens
-  Future<bool> switchCameraLens(String pairingCode) async {
+  Future<bool> switchCameraLens(String deviceId) async {
     _currentCameraFacing = _currentCameraFacing == 'front' ? 'back' : 'front';
     final now = DateTime.now().millisecondsSinceEpoch;
 
     await _rtdbClient.updatePath(
-      'devices/$pairingCode/control',
+      'devices/$deviceId/control',
       {
         'command': 'switchCamera',
         'cameraFacing': _currentCameraFacing,
         'commandId': 'cmd_${now}_switchCam',
         'parentUid': parentUid,
+        'deviceId': deviceId,
         'requestedAt': now,
         'acknowledged': false,
       },
@@ -278,7 +288,7 @@ class ParentWebRtcService {
   }
 
   /// Stops camera stream and cleans up WebRTC peer connection
-  Future<void> stopCameraStream(String pairingCode) async {
+  Future<void> stopCameraStream(String deviceId) async {
     _cameraStreamTimeout?.cancel();
     _cameraStreamTimeout = null;
     _cameraSignalingTimer?.cancel();
@@ -294,23 +304,26 @@ class ParentWebRtcService {
       }
       cameraRenderer.srcObject = null;
 
-      if (pairingCode.isNotEmpty) {
+      if (deviceId.isNotEmpty) {
         final now = DateTime.now().millisecondsSinceEpoch;
         await _rtdbClient.updatePath(
-          'devices/$pairingCode/control',
+          'devices/$deviceId/control',
           {
             'command': 'stopStream',
             'commandId': 'cmd_${now}_stopCam',
             'parentUid': parentUid,
+            'deviceId': deviceId,
             'requestedAt': now,
             'acknowledged': false,
           },
         );
         await _rtdbClient.updatePath(
-          'devices/$pairingCode/stream',
+          'devices/$deviceId/stream',
           {
             'status': 'stopped',
             'stoppedAt': now,
+            'parentUid': parentUid,
+            'deviceId': deviceId,
           },
         );
       }
@@ -370,6 +383,8 @@ class ParentWebRtcService {
             'candidate': candidate.candidate,
             'sdpMid': candidate.sdpMid,
             'sdpMLineIndex': candidate.sdpMLineIndex,
+            'parentUid': parentUid,
+            'deviceId': cleanDeviceId,
           },
         );
       };
@@ -393,6 +408,8 @@ class ParentWebRtcService {
         'childCandidates': null,
         'parentCandidates': null,
         'status': 'initializing',
+        'parentUid': parentUid,
+        'deviceId': cleanDeviceId,
       });
 
       await _rtdbClient.updatePath(
@@ -402,11 +419,15 @@ class ParentWebRtcService {
             'type': offer.type,
             'sdp': offer.sdp,
             'initiator': parentUid,
+            'parentUid': parentUid,
+            'deviceId': cleanDeviceId,
             'timestamp': DateTime.now().millisecondsSinceEpoch,
           },
           'answer': null,
           'status': 'mirroring',
           'isSharing': true,
+          'parentUid': parentUid,
+          'deviceId': cleanDeviceId,
         },
       );
 
@@ -417,6 +438,7 @@ class ParentWebRtcService {
           'command': 'startScreenShare',
           'commandId': 'cmd_${now}_screen',
           'parentUid': parentUid,
+          'deviceId': cleanDeviceId,
           'requestedAt': now,
           'acknowledged': false,
         },
@@ -504,6 +526,7 @@ class ParentWebRtcService {
             'command': 'stopScreenShare',
             'commandId': 'cmd_${now}_stopScreen',
             'parentUid': parentUid,
+            'deviceId': deviceId,
             'requestedAt': now,
             'acknowledged': false,
           },
@@ -514,6 +537,8 @@ class ParentWebRtcService {
             'status': 'standby',
             'isSharing': false,
             'stoppedAt': now,
+            'parentUid': parentUid,
+            'deviceId': deviceId,
           },
         );
       }
@@ -526,15 +551,15 @@ class ParentWebRtcService {
   // 3. REAL ONE-WAY REMOTE AUDIO (WebRTC Audio Receiver)
   // ========================================================================
 
-  Future<bool> startAudioStream({required String pairingCode}) async {
-    final cleanCode = pairingCode.trim();
-    if (cleanCode.isEmpty) return false;
+  Future<bool> startAudioStream({required String deviceId}) async {
+    final cleanDeviceId = deviceId.trim();
+    if (cleanDeviceId.isEmpty) return false;
 
     _isAudioConnecting = true;
     onStreamStateChanged?.call();
 
     try {
-      await stopAudioStream(cleanCode);
+      await stopAudioStream(cleanDeviceId);
 
       _audioPeerConnection = await createPeerConnection(_rtcConfiguration);
 
@@ -551,31 +576,36 @@ class ParentWebRtcService {
       await _audioPeerConnection!.setLocalDescription(offer);
 
       await _rtdbClient.updatePath(
-        'devices/$cleanCode/audio',
+        'devices/$cleanDeviceId/audio',
         {
           'offer': {
             'type': offer.type,
             'sdp': offer.sdp,
+            'parentUid': parentUid,
+            'deviceId': cleanDeviceId,
             'timestamp': DateTime.now().millisecondsSinceEpoch,
           },
           'answer': null,
           'status': 'transmitting',
+          'parentUid': parentUid,
+          'deviceId': cleanDeviceId,
         },
       );
 
       final now = DateTime.now().millisecondsSinceEpoch;
       await _rtdbClient.updatePath(
-        'devices/$cleanCode/control',
+        'devices/$cleanDeviceId/control',
         {
-          'command': 'startAudioStream',
+          'command': 'startAudio',
           'commandId': 'cmd_${now}_audio',
           'parentUid': parentUid,
+          'deviceId': cleanDeviceId,
           'requestedAt': now,
           'acknowledged': false,
         },
       );
 
-      _startAudioAnswerListener(cleanCode);
+      _startAudioAnswerListener(cleanDeviceId);
       _isAudioConnected = true;
       _isAudioConnecting = false;
       onStreamStateChanged?.call();
@@ -590,12 +620,12 @@ class ParentWebRtcService {
     }
   }
 
-  void _startAudioAnswerListener(String pairingCode) {
+  void _startAudioAnswerListener(String deviceId) {
     _audioSignalingTimer?.cancel();
     _audioSignalingTimer = Timer.periodic(const Duration(milliseconds: 1500), (_) async {
       if (_audioPeerConnection == null) return;
       try {
-        final audioNode = await _rtdbClient.getPath('devices/$pairingCode/audio');
+        final audioNode = await _rtdbClient.getPath('devices/$deviceId/audio');
         if (audioNode is Map<String, dynamic>) {
           final answer = audioNode['answer'] as Map<String, dynamic>?;
           if (answer != null &&
@@ -614,7 +644,7 @@ class ParentWebRtcService {
     });
   }
 
-  Future<void> stopAudioStream(String pairingCode) async {
+  Future<void> stopAudioStream(String deviceId) async {
     _audioSignalingTimer?.cancel();
     _audioSignalingTimer = null;
     _isAudioConnecting = false;
@@ -627,24 +657,27 @@ class ParentWebRtcService {
         _audioPeerConnection = null;
       }
 
-      if (pairingCode.isNotEmpty) {
+      if (deviceId.isNotEmpty) {
         final now = DateTime.now().millisecondsSinceEpoch;
         await _rtdbClient.updatePath(
-          'devices/$pairingCode/control',
+          'devices/$deviceId/control',
           {
-            'command': 'stopAudioStream',
+            'command': 'stopAudio',
             'commandId': 'cmd_${now}_stopAudio',
             'parentUid': parentUid,
+            'deviceId': deviceId,
             'requestedAt': now,
             'acknowledged': false,
           },
         );
         await _rtdbClient.updatePath(
-          'devices/$pairingCode/audio',
+          'devices/$deviceId/audio',
           {
             'status': 'standby',
             'isTransmitting': false,
             'stoppedAt': now,
+            'parentUid': parentUid,
+            'deviceId': deviceId,
           },
         );
       }

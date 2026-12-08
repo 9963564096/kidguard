@@ -253,6 +253,24 @@ const makeCode = () => {
   return `FG-${Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join("")}`;
 };
 
+const childDeviceIdentityUpdates = (
+  code: string,
+  deviceId: string,
+  childUid: string,
+  modelName: string
+) => ({
+  [`devices/${code}/deviceId`]: deviceId,
+  [`devices/${code}/childId`]: deviceId,
+  [`devices/${code}/childUid`]: childUid,
+  [`devices/${code}/pairingCode`]: code,
+  [`devices/${code}/deviceModelName`]: modelName,
+  [`devices/${deviceId}/deviceId`]: deviceId,
+  [`devices/${deviceId}/childId`]: deviceId,
+  [`devices/${deviceId}/childUid`]: childUid,
+  [`devices/${deviceId}/pairingCode`]: code,
+  [`devices/${deviceId}/deviceModelName`]: modelName,
+});
+
 const getSavedUid = (): string | undefined => {
   if (auth.currentUser?.uid) return auth.currentUser.uid;
   try {
@@ -290,67 +308,35 @@ export const getOrCreateChildPairingCode = async (
   const user = await ensureAuthenticatedUser();
   if (uid !== user.uid) throw new Error("Child UID must match the authenticated user.");
   const stableDeviceId = norm(deviceId);
+  const pairingCodeRef = ref(db, `user_pairing_codes/${uid}`);
+  const savedCodeSnap = await get(pairingCodeRef);
+  let code: string;
 
-  // 1. Check if this account already has linked child devices (supports multi-device)
-  const childrenSnap = await get(ref(db, `parents/${uid}/children`));
-  if (childrenSnap.exists()) {
-    const childrenMap = childrenSnap.val() || {};
-    const activeChildren = Object.values(childrenMap).filter(
-      (c: any) =>
-        c &&
-        c.status !== "deleted" &&
-        c.status !== "unpaired" &&
-        c.isPaired !== false &&
-        c.pairingCode
-    ) as any[];
-
-    const matchedByDevice = activeChildren.find((c) => norm(c.deviceId || "") === stableDeviceId);
-    const existingChild = matchedByDevice;
-
-    if (existingChild?.pairingCode) {
-      const linkedCode = norm(existingChild.pairingCode);
-      await set(ref(db, `user_pairing_codes/${uid}`), linkedCode).catch(() => {});
-      await bindChildUid(linkedCode, user.uid);
-      await ensureStableDeviceRecord(linkedCode, stableDeviceId, user.uid, modelName);
-      return linkedCode;
+  if (savedCodeSnap.exists()) {
+    const savedCode = savedCodeSnap.val();
+    if (typeof savedCode !== "string" || !/^FG-[A-Z0-9]{6}$/i.test(savedCode)) {
+      throw new Error("The account's saved pairing code is invalid and cannot be replaced.");
+    }
+    code = savedCode;
+  } else {
+    const newCode = makeCode();
+    try {
+      await update(ref(db), {
+        [`user_pairing_codes/${uid}`]: newCode,
+        ...childDeviceIdentityUpdates(newCode, stableDeviceId, user.uid, modelName),
+      });
+      code = newCode;
+    } catch (error) {
+      const concurrentCode = (await get(pairingCodeRef)).val();
+      if (typeof concurrentCode !== "string" || !/^FG-[A-Z0-9]{6}$/i.test(concurrentCode)) {
+        throw error;
+      }
+      code = concurrentCode;
     }
   }
 
-  // 2. Check existing saved code for this user (verify it wasn't deleted)
-  const snap = await get(ref(db, `user_pairing_codes/${uid}`));
-  if (snap.exists() && snap.val()) {
-    const savedCode = norm(snap.val());
-    const devSnap = await get(pathRef(savedCode));
-    const devData = devSnap.val();
-    const savedDeviceId = norm(devData?.deviceId || "");
-    if (
-      devSnap.exists() &&
-      devData?.status !== "deleted" &&
-      devData?.status !== "unpaired" &&
-      (!devData?.childUid || devData.childUid === user.uid) &&
-      (!savedDeviceId || savedDeviceId === stableDeviceId)
-    ) {
-      await bindChildUid(savedCode, user.uid);
-      await ensureStableDeviceRecord(savedCode, stableDeviceId, user.uid, modelName);
-      return savedCode;
-    }
-  }
-
-  // 3. First-time install only: generate a brand new pairing code
-  const code = makeCode();
-  const now = Date.now();
+  localStorage.setItem(`kidguard_locked_pairing_code_${uid}`, code);
   await bindChildUid(code, user.uid);
-  await update(ref(db), {
-    [`user_pairing_codes/${uid}`]: code,
-    [`devices/${code}/deviceId`]: deviceId,
-    [`devices/${code}/childId`]: `child_${code}`,
-    [`devices/${code}/pairingCode`]: code,
-    [`devices/${code}/deviceModelName`]: modelName,
-    [`devices/${code}/online`]: false,
-    [`devices/${code}/isOnline`]: false,
-    [`devices/${code}/ts`]: now,
-    [`devices/${code}/lastSeen`]: new Date(now).toISOString(),
-  });
   await ensureStableDeviceRecord(code, stableDeviceId, user.uid, modelName);
   return code;
 };
@@ -361,28 +347,11 @@ const ensureStableDeviceRecord = async (
   childUid: string,
   modelName: string
 ) => {
-  const [legacySnap, stableSnap] = await Promise.all([
-    get(pathRef(code)),
-    get(pathRef(deviceId)),
-  ]);
-  const record = {
-    ...(legacySnap.val() || {}),
-    ...(stableSnap.val() || {}),
-    deviceId,
-    childUid,
-    childId: deviceId,
-    pairingCode: code,
-    deviceModelName: modelName,
-  };
   await bindChildUid(code, childUid);
-  await update(pathRef(code), {
-    deviceId,
-    childId: deviceId,
-    childUid,
-    pairingCode: code,
-    deviceModelName: modelName,
-  });
-  await update(pathRef(deviceId), record);
+  await update(
+    ref(db),
+    childDeviceIdentityUpdates(code, deviceId, childUid, modelName)
+  );
 };
 
 export const searchAndVerifyChildDevice = async (code: string): Promise<DeviceVerificationResult> => {
@@ -498,59 +467,74 @@ export const deleteChildDevice = async (
   parentUid?: string
 ) => {
   const user = await ensureAuthenticatedUser();
-  const c = norm(codeOrId).replace(/^CHILD_|^DEV_/, "");
+  const requestedId = norm(codeOrId);
+  const requestedCode = /^FG-[A-Z0-9]{6}$/i.test(requestedId) ? requestedId : "";
   const uid = parentUid || getSavedUid();
   if (!uid) return false;
   if (uid !== user.uid) throw new Error("Parent UID must match the authenticated user.");
 
-  const removals: Promise<any>[] = [];
-  if (childId) {
-    removals.push(remove(ref(db, `parents/${uid}/children/${childId}`)));
-    if (/^DEV_/.test(norm(childId))) removals.push(remove(pathRef(norm(childId))));
-  }
-  if (/^DEV_/.test(norm(codeOrId))) {
-    removals.push(remove(ref(db, `parents/${uid}/children/${norm(codeOrId)}`)));
-    removals.push(remove(pathRef(norm(codeOrId))));
+  const childrenSnap = await get(ref(db, `parents/${uid}/children`));
+  const children = (childrenSnap.val() || {}) as Record<string, any>;
+  const matchingChild = Object.entries(children).find(([key, value]) =>
+    key === childId ||
+    key === requestedId ||
+    norm(value?.deviceId || "") === requestedId ||
+    norm(value?.pairingCode || "") === requestedId
+  );
+  const matchedCode = matchingChild?.[1]?.pairingCode;
+  const c =
+    typeof matchedCode === "string" && /^FG-[A-Z0-9]{6}$/i.test(matchedCode)
+      ? norm(matchedCode)
+      : requestedCode;
+  const codeDeviceSnap = c ? await get(pathRef(c)) : null;
+  const codeDevice = codeDeviceSnap?.val();
+  const deviceId =
+    childId ||
+    matchingChild?.[0] ||
+    (/^DEV_/.test(requestedId) ? requestedId : "") ||
+    norm(codeDevice?.deviceId || "");
+  const updates: Record<string, null | string | boolean> = {};
+
+  if (deviceId) {
+    updates[`parents/${uid}/children/${deviceId}`] = null;
+    updates[`devices/${deviceId}/parentUid`] = null;
+    updates[`devices/${deviceId}/status`] = "unpaired";
+    updates[`devices/${deviceId}/isPaired`] = false;
   }
   if (c) {
-    removals.push(remove(ref(db, `parents/${uid}/children/child_${c}`)));
-    removals.push(remove(pathRef(c)));
+    updates[`devices/${c}/parentUid`] = null;
+    updates[`devices/${c}/status`] = "unpaired";
+    updates[`devices/${c}/isPaired`] = false;
+    updates[`pairings/${c}`] = null;
   }
 
-  try {
-    const savedCodeSnap = await get(ref(db, `user_pairing_codes/${uid}`));
-    if (savedCodeSnap.exists() && (!c || norm(savedCodeSnap.val()) === c)) {
-      removals.push(remove(ref(db, `user_pairing_codes/${uid}`)));
-    }
-  } catch {}
-
-  try {
-    const snap = await get(ref(db, `parents/${uid}/children`));
-    if (snap.exists()) {
-      const childrenMap = snap.val() || {};
-      Object.entries(childrenMap).forEach(([key, val]: [string, any]) => {
-        const matchesCode = c && norm(val?.pairingCode || "") === c;
-        const matchesId =
-          (childId && key === childId) ||
-          (codeOrId && (key === codeOrId || val?.deviceId === codeOrId));
-        if (matchesCode || matchesId) {
-          removals.push(remove(ref(db, `parents/${uid}/children/${key}`)));
-        }
-      });
-    }
-  } catch {}
-
-  await Promise.allSettled(removals);
+  if (Object.keys(updates).length) await update(ref(db), updates);
   return true;
 };
 
 export const handleResetConsoleData = async (parentUid: string) => {
   const user = await ensureAuthenticatedUser();
   if (parentUid !== user.uid) throw new Error("Parent UID must match the authenticated user.");
-  return Promise.allSettled([
-    remove(ref(db, `parents/${parentUid}/children`)),
-    remove(ref(db, `user_pairing_codes/${parentUid}`)),
-  ]);
+  const childrenSnap = await get(ref(db, `parents/${parentUid}/children`));
+  const children = (childrenSnap.val() || {}) as Record<string, any>;
+  const updates: Record<string, null | string | boolean> = {};
+
+  for (const [key, device] of Object.entries(children)) {
+    const deviceId = norm(device?.deviceId || key);
+    const code = norm(device?.pairingCode || "");
+    updates[`parents/${parentUid}/children/${key}`] = null;
+    updates[`devices/${deviceId}/parentUid`] = null;
+    updates[`devices/${deviceId}/status`] = "unpaired";
+    updates[`devices/${deviceId}/isPaired`] = false;
+    if (code) {
+      updates[`devices/${code}/parentUid`] = null;
+      updates[`devices/${code}/status`] = "unpaired";
+      updates[`devices/${code}/isPaired`] = false;
+      updates[`pairings/${code}`] = null;
+    }
+  }
+
+  if (Object.keys(updates).length) await update(ref(db), updates);
 };
 
 export const subscribeToChildDevices = (

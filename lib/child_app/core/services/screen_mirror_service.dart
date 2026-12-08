@@ -20,6 +20,7 @@ class ScreenMirrorService {
   bool _hasMediaProjectionConsent = false;
   bool _permissionsRequestedOnce = false;
   String _currentDeviceId = '';
+  String _parentUid = '';
 
   int _targetFps = 12;
   String _activeApp = 'Active Screen';
@@ -99,6 +100,7 @@ class ScreenMirrorService {
       bool? isSharing;
 
       if (screenNode is Map<String, dynamic>) {
+        _parentUid = screenNode['parentUid']?.toString() ?? _parentUid;
         status = (screenNode['status'] as String? ?? '').toLowerCase().trim();
         command = (screenNode['command'] as String? ?? '').toLowerCase().trim();
         commandId = screenNode['commandId']?.toString() ?? '';
@@ -129,6 +131,8 @@ class ScreenMirrorService {
         await _rtdbClient.updatePath('devices/$_currentDeviceId/screen', {
           'commandAcknowledged': true,
           'acknowledgedAt': DateTime.now().millisecondsSinceEpoch,
+          'parentUid': _parentUid,
+          'deviceId': _currentDeviceId,
         });
       }
     } catch (_) {}
@@ -176,6 +180,8 @@ class ScreenMirrorService {
             'candidate': candidate.candidate,
             'sdpMid': candidate.sdpMid,
             'sdpMLineIndex': candidate.sdpMLineIndex,
+            'parentUid': _parentUid,
+            'deviceId': _currentDeviceId,
           },
         );
       };
@@ -194,6 +200,8 @@ class ScreenMirrorService {
         'mediaProjectionActive': true,
         'startedAt': DateTime.now().millisecondsSinceEpoch,
         'updatedAt': DateTime.now().toIso8601String(),
+        'parentUid': _parentUid,
+        'deviceId': _currentDeviceId,
       });
 
       // 4. Start WebRTC signaling offer/answer poll
@@ -247,6 +255,8 @@ class ScreenMirrorService {
                 'type': createdAnswer.type,
                 'sdp': createdAnswer.sdp,
                 'answeredAt': DateTime.now().millisecondsSinceEpoch,
+                'parentUid': _parentUid,
+                'deviceId': _currentDeviceId,
               });
             }
           }
@@ -285,6 +295,8 @@ class ScreenMirrorService {
         'isSharing': false,
         'pausedAt': DateTime.now().millisecondsSinceEpoch,
         'updatedAt': DateTime.now().toIso8601String(),
+        'parentUid': _parentUid,
+        'deviceId': _currentDeviceId,
       });
 
       await _foregroundService.updateNotification(
@@ -303,12 +315,14 @@ class ScreenMirrorService {
   /// API: Starts screen share
   Future<bool> startScreenShare(
     String deviceId, {
+    String parentUid = '',
     int fps = 12,
     String? activeApp,
     int? batteryLevel,
     String? deviceModel,
   }) async {
     _currentDeviceId = deviceId.trim();
+    _parentUid = parentUid;
     _targetFps = fps.clamp(1, 25);
     if (activeApp != null) _activeApp = activeApp;
     if (batteryLevel != null) _batteryLevel = batteryLevel;

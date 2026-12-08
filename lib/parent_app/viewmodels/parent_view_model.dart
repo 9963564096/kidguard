@@ -19,6 +19,7 @@ class ParentViewModel extends ChangeNotifier {
   String? _errorMessage;
   String? _statusMessage;
   Timer? _telemetryPollingTimer;
+  StreamSubscription<DatabaseEvent>? _childrenSubscription;
 
   ParentViewModel({
     RtdbClientService? rtdbClient,
@@ -36,6 +37,7 @@ class ParentViewModel extends ChangeNotifier {
       notifyListeners();
     };
 
+    _subscribeToChildren();
     _startTelemetryPolling();
   }
 
@@ -54,6 +56,52 @@ class ParentViewModel extends ChangeNotifier {
   void clearError() {
     _errorMessage = null;
     notifyListeners();
+  }
+
+  void _subscribeToChildren() {
+    if (AuthService().currentUserId != parentUid) {
+      _errorMessage = 'Parent UID must match the authenticated Firebase user.';
+      return;
+    }
+
+    _childrenSubscription = FirebaseDatabase.instance
+        .ref('parents/$parentUid/children')
+        .onValue
+        .listen((event) {
+      final raw = event.snapshot.value;
+      final restoredDevices = <ChildDevice>[];
+      if (raw is Map) {
+        for (final entry in raw.entries) {
+          if (entry.value is! Map) continue;
+          final data = Map<String, dynamic>.from(entry.value as Map);
+          if (data['status'] == 'deleted' ||
+              data['status'] == 'unpaired' ||
+              data['isPaired'] == false) {
+            continue;
+          }
+          restoredDevices.add(
+            ChildDevice.fromMap(entry.key.toString(), data),
+          );
+        }
+      }
+
+      final selectedDeviceId = _selectedDevice?.deviceId;
+      _devices
+        ..clear()
+        ..addAll(restoredDevices);
+      _selectedDevice = null;
+      for (final device in _devices) {
+        if (device.deviceId == selectedDeviceId) {
+          _selectedDevice = device;
+          break;
+        }
+      }
+      _selectedDevice ??= _devices.isNotEmpty ? _devices.first : null;
+      notifyListeners();
+    }, onError: (Object error) {
+      _errorMessage = 'Could not load paired child devices: $error';
+      notifyListeners();
+    });
   }
 
   // ========================================================================
@@ -141,10 +189,30 @@ class ParentViewModel extends ChangeNotifier {
     notifyListeners();
 
     try {
+      final pairingSnapshot =
+          await FirebaseDatabase.instance.ref('devices/$cleanCode').get();
+      final rawPairingData = pairingSnapshot.value;
+      if (rawPairingData is! Map) {
+        throw StateError('The pairing code does not contain a device record.');
+      }
+      final pairingData = Map<String, dynamic>.from(rawPairingData);
+      final deviceId = (pairingData['deviceId'] ?? pairingData['childId'])
+          ?.toString()
+          .trim();
+      if (deviceId == null || deviceId.isEmpty || deviceId.contains('/')) {
+        throw StateError('The pairing code is missing a valid stable deviceId.');
+      }
+      final childUid = pairingData['childUid']?.toString();
+
       final now = DateTime.now().millisecondsSinceEpoch;
       final payload = <String, dynamic>{
+        'deviceId': deviceId,
         'status': 'paired',
+        'isPaired': true,
         'pairedAt': now,
+        'pairingCode': cleanCode,
+        'parentUid': user.uid,
+        if (childUid != null && childUid.isNotEmpty) 'childUid': childUid,
       };
 
       if (customLabel != null && customLabel.trim().isNotEmpty) {
@@ -166,23 +234,40 @@ class ParentViewModel extends ChangeNotifier {
       // Enforce 1-device limit: unpair all existing first
       for (final oldDev in _devices) {
         if (oldDev.pairingCode != cleanCode) {
-          await _rtdbClient.deletePath('devices/${oldDev.pairingCode}');
+          await FirebaseDatabase.instance.ref().update({
+            'parents/$parentUid/children/${oldDev.deviceId}': null,
+            'devices/${oldDev.deviceId}/parentUid': null,
+            'devices/${oldDev.deviceId}/status': 'unpaired',
+            'devices/${oldDev.deviceId}/isPaired': false,
+            'devices/${oldDev.pairingCode}/parentUid': null,
+            'devices/${oldDev.pairingCode}/status': 'unpaired',
+            'devices/${oldDev.pairingCode}/isPaired': false,
+            'pairings/${oldDev.pairingCode}': null,
+          });
         }
       }
       _devices.clear();
 
-      // Update RTDB node
-      await _rtdbClient.updatePath('devices/$cleanCode', payload);
-      await _rtdbClient.updatePath('pairings/$cleanCode', {
+      final updates = <String, Object?>{};
+      for (final node in <String>{cleanCode, deviceId}) {
+        for (final entry in payload.entries) {
+          updates['devices/$node/${entry.key}'] = entry.value;
+        }
+      }
+      updates['pairings/$cleanCode'] = payload;
+      updates['parents/${user.uid}/children/$deviceId'] = payload;
+      await FirebaseDatabase.instance.ref().update(updates);
+
+      final stableSnapshot =
+          await FirebaseDatabase.instance.ref('devices/$deviceId').get();
+      final stableData = stableSnapshot.value is Map
+          ? Map<String, dynamic>.from(stableSnapshot.value as Map)
+          : <String, dynamic>{};
+      final newDevice = ChildDevice.fromMap(deviceId, {
+        ...pairingData,
+        ...stableData,
         ...payload,
-        'parentUid': user.uid,
       });
-
-      // Fetch snapshot from RTDB
-      final snapshot = await _rtdbClient.getPath('devices/$cleanCode');
-      final deviceData = (snapshot is Map<String, dynamic>) ? snapshot : payload;
-
-      final newDevice = ChildDevice.fromMap(cleanCode, deviceData);
 
       _devices.add(newDevice);
       _selectedDevice = newDevice;
@@ -222,9 +307,9 @@ class ParentViewModel extends ChangeNotifier {
             if (dev.isOnline && !updated.isOnline) {
               _statusMessage = 'Child device offline or heartbeat stale; active streams disconnected.';
               unawaited(Future.wait([
-                _webRtcService.stopCameraStream(dev.pairingCode),
+                _webRtcService.stopCameraStream(dev.deviceId),
                 _webRtcService.stopScreenMirror(dev.deviceId),
-                _webRtcService.stopAudioStream(dev.pairingCode),
+                _webRtcService.stopAudioStream(dev.deviceId),
               ]).then((_) {}));
             }
             hasChanges = true;
@@ -264,12 +349,14 @@ class ParentViewModel extends ChangeNotifier {
   /// Triggers immediate hardware GPS fix update from child device
   Future<bool> refreshGpsLocation(String pairingCode) async {
     final now = DateTime.now().millisecondsSinceEpoch;
+    final deviceId = _resolveDeviceId(pairingCode);
     final ok = await _rtdbClient.updatePath(
-      'devices/$pairingCode/control',
+      'devices/$deviceId/control',
       {
         'command': 'syncLocation',
         'commandId': 'cmd_${now}_gps',
         'parentUid': parentUid,
+        'deviceId': deviceId,
         'requestedAt': now,
         'acknowledged': false,
       },
@@ -282,23 +369,23 @@ class ParentViewModel extends ChangeNotifier {
   }
 
   /// Starts real WebRTC remote camera feed
-  Future<bool> startCameraStream(String pairingCode) async {
-    if (!await _isDeviceFreshlyOnline(pairingCode)) {
+  Future<bool> startCameraStream(String deviceId) async {
+    if (!await _isDeviceFreshlyOnline(deviceId)) {
       _statusMessage = 'Child device offline or heartbeat stale. Retry after it reconnects.';
       notifyListeners();
       return false;
     }
-    return await _webRtcService.startCameraStream(pairingCode: pairingCode);
+    return await _webRtcService.startCameraStream(deviceId: deviceId);
   }
 
   /// Stops WebRTC remote camera feed
-  Future<void> stopCameraStream(String pairingCode) async {
-    await _webRtcService.stopCameraStream(pairingCode);
+  Future<void> stopCameraStream(String deviceId) async {
+    await _webRtcService.stopCameraStream(deviceId);
   }
 
   /// Switches camera lens (Front/Back)
-  Future<bool> switchCameraLens(String pairingCode) async {
-    return await _webRtcService.switchCameraLens(pairingCode);
+  Future<bool> switchCameraLens(String deviceId) async {
+    return await _webRtcService.switchCameraLens(deviceId);
   }
 
   /// Starts real WebRTC screen mirror
@@ -317,13 +404,22 @@ class ParentViewModel extends ChangeNotifier {
   }
 
   /// Starts real one-way remote audio
-  Future<bool> startAudioStream(String pairingCode) async {
-    if (!await _isDeviceFreshlyOnline(pairingCode)) {
+  Future<bool> startAudioStream(String deviceId) async {
+    if (!await _isDeviceFreshlyOnline(deviceId)) {
       _statusMessage = 'Child device offline or heartbeat stale. Retry after it reconnects.';
       notifyListeners();
       return false;
     }
-    return await _webRtcService.startAudioStream(pairingCode: pairingCode);
+    return await _webRtcService.startAudioStream(deviceId: deviceId);
+  }
+
+  String _resolveDeviceId(String id) {
+    for (final device in _devices) {
+      if (device.deviceId == id || device.pairingCode == id) {
+        return device.deviceId.isNotEmpty ? device.deviceId : id;
+      }
+    }
+    return id;
   }
 
   Future<bool> _isDeviceFreshlyOnline(String id) async {
@@ -349,19 +445,21 @@ class ParentViewModel extends ChangeNotifier {
   }
 
   /// Stops one-way audio
-  Future<void> stopAudioStream(String pairingCode) async {
-    await _webRtcService.stopAudioStream(pairingCode);
+  Future<void> stopAudioStream(String deviceId) async {
+    await _webRtcService.stopAudioStream(deviceId);
   }
 
   /// Plays alarm / loud siren on child phone
   Future<bool> playSirenOnChildDevice(String pairingCode) async {
     final now = DateTime.now().millisecondsSinceEpoch;
+    final deviceId = _resolveDeviceId(pairingCode);
     return await _rtdbClient.updatePath(
-      'devices/$pairingCode/control',
+      'devices/$deviceId/control',
       {
         'command': 'playSiren',
         'commandId': 'cmd_${now}_siren',
         'parentUid': parentUid,
+        'deviceId': deviceId,
         'requestedAt': now,
         'acknowledged': false,
       },
@@ -371,15 +469,17 @@ class ParentViewModel extends ChangeNotifier {
   /// Sends a generic remote command to child device
   Future<bool> sendRemoteCommand(String pairingCode, String command, [Map<String, dynamic>? extra]) async {
     final now = DateTime.now().millisecondsSinceEpoch;
+    final deviceId = _resolveDeviceId(pairingCode);
     final payload = {
       'command': command,
       'commandId': 'cmd_${now}_$command',
-      'parentUid': parentUid,
       'requestedAt': now,
       'acknowledged': false,
       ...?extra,
+      'parentUid': parentUid,
+      'deviceId': deviceId,
     };
-    return await _rtdbClient.updatePath('devices/$pairingCode/control', payload);
+    return await _rtdbClient.updatePath('devices/$deviceId/control', payload);
   }
 
   /// Unlinks child device
@@ -387,29 +487,34 @@ class ParentViewModel extends ChangeNotifier {
     final deviceIndex = _devices.indexWhere((d) => d.pairingCode == pairingCode);
     final ChildDevice? device = deviceIndex >= 0 ? _devices[deviceIndex] : null;
 
-    await _webRtcService.stopCameraStream(pairingCode);
+    final deviceId = device?.deviceId ?? pairingCode;
+    await _webRtcService.stopCameraStream(deviceId);
     await _webRtcService.stopScreenMirror(device?.deviceId ?? pairingCode);
-    await _webRtcService.stopAudioStream(pairingCode);
+    await _webRtcService.stopAudioStream(deviceId);
 
-    if (device != null) {
-      _devices.removeAt(deviceIndex);
-      // Also delete the parent link
-      await _rtdbClient.deletePath('parents/$parentUid/children/${device.childId}');
-    }
+    final updates = <String, Object?>{
+      if (device != null) 'parents/$parentUid/children/${device.deviceId}': null,
+      'devices/$deviceId/parentUid': null,
+      'devices/$deviceId/status': 'unpaired',
+      'devices/$deviceId/isPaired': false,
+      'devices/$pairingCode/parentUid': null,
+      'devices/$pairingCode/status': 'unpaired',
+      'devices/$pairingCode/isPaired': false,
+      'pairings/$pairingCode': null,
+    };
+    await FirebaseDatabase.instance.ref().update(updates);
 
+    if (device != null) _devices.removeAt(deviceIndex);
     if (_selectedDevice?.pairingCode == pairingCode) {
       _selectedDevice = _devices.isNotEmpty ? _devices.first : null;
     }
-
-    await _rtdbClient.deletePath('devices/$pairingCode');
-    await _rtdbClient.deletePath('pairings/$pairingCode');
-    
     notifyListeners();
   }
 
   @override
   void dispose() {
     _telemetryPollingTimer?.cancel();
+    _childrenSubscription?.cancel();
     _webRtcService.dispose();
     super.dispose();
   }

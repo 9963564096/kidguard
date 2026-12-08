@@ -38,7 +38,7 @@
     "user_pairing_codes": {
       "$uid": {
         ".read": "auth != null && auth.uid == $uid",
-        ".write": "auth != null && auth.uid == $uid"
+        ".write": "auth != null && auth.uid == $uid && !data.exists()"
       }
     }
   }

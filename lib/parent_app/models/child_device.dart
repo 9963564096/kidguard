@@ -1,7 +1,7 @@
 import '../../child_app/data/models/telemetry_payload.dart';
 
 /// Real-Time Child Device Telemetry Model for Parent Console
-/// Bound directly to Firebase Realtime Database node: `/devices/{pairingCode}`
+/// Bound directly to Firebase Realtime Database node: `/devices/{deviceId}`
 class ChildDevice {
   final String childId;
   final String deviceId;

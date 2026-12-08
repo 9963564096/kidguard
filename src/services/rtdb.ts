@@ -50,11 +50,19 @@ export const ensureAuthenticatedUser = async () => {
 };
 
 export type StreamMode = "camera" | "audio" | "screen";
+export interface StreamWriteMetadata {
+  parentUid?: string | null;
+  deviceId?: string;
+}
 
 export const norm = (code: string) => (code || "").replace(/\s+/g, "").toUpperCase();
 export const pathRef = (code: string, sub = "") =>
   ref(db, `devices/${norm(code)}${sub ? `/${sub}` : ""}`);
 const streamChannel = (mode: StreamMode) => mode === "screen" ? "screen" : mode === "audio" ? "audio" : "stream";
+const streamMetadata = (code: string, metadata: StreamWriteMetadata = {}) => ({
+  parentUid: metadata.parentUid ?? null,
+  deviceId: metadata.deviceId ?? norm(code),
+});
 
 const clean = (data: any) =>
   JSON.parse(JSON.stringify(data ?? {}, (_, v) => (typeof v === "number" && !Number.isFinite(v) ? 0 : v)));
@@ -271,6 +279,8 @@ export const sendCmd = (
     id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     ack: false,
     ...extra,
+    parentUid: extra.parentUid ?? auth.currentUser?.uid ?? null,
+    deviceId: norm(code),
   }, isCancelled);
 
 export const watchCmd = (code: string, cb: (cmd: any) => void) => {
@@ -285,18 +295,27 @@ export const watchCmd = (code: string, cb: (cmd: any) => void) => {
   });
 };
 
-export const ackCmd = async (code: string, isCancelled: () => boolean = () => false) => {
+export const ackCmd = async (
+  code: string,
+  isCancelled: () => boolean = () => false,
+  metadata: StreamWriteMetadata = {}
+) => {
   if (isCancelled()) return;
   await ensureAuthenticatedUser();
   if (isCancelled()) return;
-  return update(pathRef(code, "control"), { ack: true, ackAt: Date.now() });
+  return update(pathRef(code, "control"), {
+    ack: true,
+    ackAt: Date.now(),
+    ...streamMetadata(code, metadata),
+  });
 };
 
 // ---------------- WEBRTC SIGNALING ----------------
 export const startStreamNode = async (
   code: string,
   mode: StreamMode,
-  isCancelled: () => boolean = () => false
+  isCancelled: () => boolean = () => false,
+  metadata: StreamWriteMetadata = {}
 ) => {
   if (isCancelled()) return;
   await ensureAuthenticatedUser();
@@ -311,14 +330,21 @@ export const startStreamNode = async (
     answer: null,
     childCandidates: null,
     parentCandidates: null,
+    ...streamMetadata(code, metadata),
   });
 };
 
-export const updateStreamStatus = async (code: string, mode: StreamMode, status: "active" | "stopped" | "error") => {
+export const updateStreamStatus = async (
+  code: string,
+  mode: StreamMode,
+  status: "active" | "stopped" | "error",
+  metadata: StreamWriteMetadata = {}
+) => {
   await ensureAuthenticatedUser();
   return update(pathRef(code, streamChannel(mode)), {
     status,
     updatedAt: Date.now(),
+    ...streamMetadata(code, metadata),
   });
 };
 
@@ -327,12 +353,17 @@ export const sendSDP = async (
   mode: StreamMode,
   type: "offer" | "answer",
   sdp: RTCSessionDescriptionInit,
-  isCancelled: () => boolean = () => false
+  isCancelled: () => boolean = () => false,
+  metadata: StreamWriteMetadata = {}
 ) => {
   if (isCancelled()) return;
   await ensureAuthenticatedUser();
   if (isCancelled()) return;
-  return set(pathRef(code, `${streamChannel(mode)}/${type}`), clean({ type: sdp.type, sdp: sdp.sdp }));
+  return set(pathRef(code, `${streamChannel(mode)}/${type}`), clean({
+    type: sdp.type,
+    sdp: sdp.sdp,
+    ...streamMetadata(code, metadata),
+  }));
 };
 
 export const watchSDP = (
@@ -350,14 +381,18 @@ export const addIce = (
   mode: StreamMode,
   side: "childCandidates" | "parentCandidates",
   candidate: RTCIceCandidateInit,
-  isCancelled: () => boolean = () => false
+  isCancelled: () => boolean = () => false,
+  metadata: StreamWriteMetadata = {}
 ) => {
   const c = norm(code);
   if (!c || !candidate || isCancelled()) return Promise.resolve();
   const raw = typeof (candidate as any).toJSON === "function" ? (candidate as any).toJSON() : candidate;
   return ensureAuthenticatedUser().then(() => {
     if (isCancelled()) return;
-    return push(pathRef(c, `${streamChannel(mode)}/${side}`), clean(raw));
+    return push(pathRef(c, `${streamChannel(mode)}/${side}`), clean({
+      ...raw,
+      ...streamMetadata(c, metadata),
+    }));
   });
 };
 
@@ -387,7 +422,8 @@ export const watchIce = (
 export const stopStreamNode = async (
   code: string,
   mode: StreamMode = "camera",
-  isCancelled: () => boolean = () => false
+  isCancelled: () => boolean = () => false,
+  metadata: StreamWriteMetadata = {}
 ) => {
   if (isCancelled()) return;
   await ensureAuthenticatedUser();
@@ -399,5 +435,7 @@ export const stopStreamNode = async (
     answer: null,
     childCandidates: null,
     parentCandidates: null,
+    parentUid: metadata.parentUid ?? null,
+    deviceId: metadata.deviceId ?? norm(code),
   });
 };

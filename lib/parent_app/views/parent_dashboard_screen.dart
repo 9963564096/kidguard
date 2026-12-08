@@ -665,14 +665,14 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                       return;
                     }
                     if (webRtc.isCameraConnected || webRtc.isCameraConnecting) {
-                      await widget.viewModel.stopCameraStream(device.pairingCode);
+                      await widget.viewModel.stopCameraStream(device.deviceId);
                       setState(() => _showCameraView = false);
                     } else {
                       setState(() {
                         _showCameraView = true;
                         _showScreenView = false;
                       });
-                      await widget.viewModel.startCameraStream(device.pairingCode);
+                      await widget.viewModel.startCameraStream(device.deviceId);
                     }
                   },
                   icon: Icon(
@@ -787,9 +787,9 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                   TextButton(
                     onPressed: () async {
                       await Future.wait([
-                        widget.viewModel.stopCameraStream(device.pairingCode),
+                        widget.viewModel.stopCameraStream(device.deviceId),
                         widget.viewModel.stopScreenMirror(device.deviceId),
-                        widget.viewModel.stopAudioStream(device.pairingCode),
+                        widget.viewModel.stopAudioStream(device.deviceId),
                       ]);
                       if (mounted) {
                         setState(() {
@@ -851,7 +851,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                                   ),
                                   const SizedBox(height: 4),
                                   Text(
-                                    'Signaling over RTDB: /devices/${device.pairingCode}/stream',
+                                    'Signaling over RTDB: /devices/${device.deviceId}/stream',
                                     textAlign: TextAlign.center,
                                     style: const TextStyle(color: Colors.white54, fontSize: 10, fontFamily: 'monospace'),
                                   ),
@@ -891,7 +891,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                           icon: const Icon(Icons.flip_camera_ios_rounded, color: Colors.white, size: 20),
                           tooltip: 'Switch Camera Lens',
                           style: IconButton.styleFrom(backgroundColor: Colors.black54),
-                          onPressed: () => widget.viewModel.switchCameraLens(device.pairingCode),
+                          onPressed: () => widget.viewModel.switchCameraLens(device.deviceId),
                         ),
                         const SizedBox(width: 8),
                         IconButton(
@@ -899,7 +899,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                           tooltip: 'Close Stream',
                           style: IconButton.styleFrom(backgroundColor: Colors.red.withOpacity(0.8)),
                           onPressed: () async {
-                            await widget.viewModel.stopCameraStream(device.pairingCode);
+                            await widget.viewModel.stopCameraStream(device.deviceId);
                             setState(() => _showCameraView = false);
                           },
                         ),
@@ -1040,9 +1040,9 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                   return;
                 }
                 if (webRtc.isAudioConnected || webRtc.isAudioConnecting) {
-                  await widget.viewModel.stopAudioStream(device.pairingCode);
+                  await widget.viewModel.stopAudioStream(device.deviceId);
                 } else {
-                  await widget.viewModel.startAudioStream(device.pairingCode);
+                  await widget.viewModel.startAudioStream(device.deviceId);
                 }
               },
               icon: Icon(
