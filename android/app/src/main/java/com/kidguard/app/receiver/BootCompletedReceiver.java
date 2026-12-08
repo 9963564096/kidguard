@@ -9,6 +9,7 @@ import android.util.Log;
 import androidx.core.content.ContextCompat;
 
 import com.kidguard.app.service.HeartbeatForegroundService;
+import com.kidguard.app.service.HeartbeatWorkScheduler;
 
 public class BootCompletedReceiver extends BroadcastReceiver {
     private static final String TAG = "BootCompletedReceiver";
@@ -16,11 +17,20 @@ public class BootCompletedReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         if (context == null || intent == null || intent.getAction() == null) return;
+        if (Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction()) ||
+                "android.intent.action.QUICKBOOT_POWERON".equals(intent.getAction()) ||
+                Intent.ACTION_REBOOT.equals(intent.getAction())) {
+            if (HeartbeatForegroundService.isRecoveryEnabled(context) &&
+                    HeartbeatForegroundService.hasValidRecoverySession(context)) {
+                HeartbeatWorkScheduler.ensureScheduled(context);
+            }
+        }
         startHeartbeatService(context, intent.getAction());
     }
 
-    public static void startHeartbeatService(Context context, String action) {
-        if (context == null || action == null) return;
+    public static boolean startHeartbeatService(Context context, String action) {
+        if (context == null || action == null ||
+                !HeartbeatForegroundService.isRecoveryEnabled(context)) return false;
 
         String deviceId = HeartbeatForegroundService.getDeviceId(context);
         String uid = HeartbeatForegroundService.getUid(context);
@@ -30,7 +40,7 @@ public class BootCompletedReceiver extends BroadcastReceiver {
                 HeartbeatForegroundService.getRefreshToken(context).isEmpty()) {
             Log.w(TAG, "Skipping service start on action=" + action +
                     ": invalid or missing deviceId.");
-            return;
+            return false;
         }
 
         Context appContext = context.getApplicationContext();
@@ -66,9 +76,11 @@ public class BootCompletedReceiver extends BroadcastReceiver {
             }
             Log.i(TAG, "HeartbeatForegroundService start requested on action=" + action +
                     " for deviceId=" + deviceId);
+            return true;
         } catch (RuntimeException error) {
             Log.w(TAG, "Failed to start HeartbeatForegroundService on action=" + action +
                     " (will retry on unlock/app launch).", error);
+            return false;
         }
     }
 }

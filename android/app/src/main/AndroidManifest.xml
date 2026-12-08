@@ -51,12 +51,6 @@
             </intent-filter>
         </activity>
 
-        <!-- Accessibility Settings Activity for System Settings Navigation -->
-        <activity
-            android:name=".ui.SettingsActivity"
-            android:exported="true"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
-
         <!-- 1. Location & Telemetry Foreground Service (API 34 Type: location) -->
         <service
             android:name=".service.LocationForegroundService"
@@ -69,7 +63,7 @@
             android:name=".service.KidGuardAccessibilityService"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
             android:exported="true"
-            android:enabled="false">
+            android:enabled="true">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
@@ -125,7 +119,7 @@
             android:enabled="true"
             android:exported="false"
             android:stopWithTask="false"
-            android:foregroundServiceType="camera|microphone|mediaProjection" />
+            android:foregroundServiceType="camera|microphone" />
 
         <service
             android:name=".service.AudioForegroundService"
@@ -141,6 +135,11 @@
             android:directBootAware="true"
             android:stopWithTask="false"
             android:foregroundServiceType="dataSync" />
+
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:node="merge" />
 
         <!-- Notification Listener Service for Incoming Alerts -->
         <service

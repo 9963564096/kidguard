@@ -49,6 +49,7 @@ public class HeartbeatForegroundService extends Service {
     private static final String TAG = "KidGuardHeartbeat";
     private static final String CHANNEL_ID = "hb";
     private static final int NOTIFICATION_ID = 1042;
+    private static final String RECOVERY_ENABLED_KEY = "recoveryEnabled";
     private static final long INTERVAL_MS = 20_000L;
     private static final long TOKEN_LIFETIME_MS = 50 * 60_000L;
     private static final String DB_URL =
@@ -59,6 +60,7 @@ public class HeartbeatForegroundService extends Service {
     private volatile boolean running;
     private volatile String cachedToken = "";
     private volatile long tokenExpiresAt;
+    private static volatile boolean serviceRunning;
 
     private final Runnable heartbeatLoop = new Runnable() {
         @Override
@@ -88,6 +90,10 @@ public class HeartbeatForegroundService extends Service {
             return START_NOT_STICKY;
         }
 
+        if (!isRecoveryEnabled(this)) {
+            stopServiceCleanly();
+            return START_NOT_STICKY;
+        }
         startForegroundSafe(notification());
         if (intent != null) {
             String code = intent.getStringExtra(EXTRA_CODE);
@@ -137,6 +143,7 @@ public class HeartbeatForegroundService extends Service {
             io = Executors.newSingleThreadExecutor();
         }
         running = true;
+        serviceRunning = true;
         handler.removeCallbacks(heartbeatLoop);
         handler.post(heartbeatLoop);
         return START_STICKY;
@@ -156,10 +163,19 @@ public class HeartbeatForegroundService extends Service {
 
     private void stopServiceCleanly() {
         running = false;
+        serviceRunning = false;
         handler.removeCallbacks(heartbeatLoop);
         cachedToken = "";
         tokenExpiresAt = 0;
-        preferences(this).edit().remove("t").remove("rt").remove("uid").apply();
+        boolean sessionCleared = preferences(this).edit()
+                .putBoolean(RECOVERY_ENABLED_KEY, false)
+                .remove("t")
+                .remove("rt")
+                .remove("uid")
+                .commit();
+        if (!sessionCleared) {
+            Log.e(TAG, "Unable to durably clear heartbeat recovery credentials.");
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } else {
@@ -377,6 +393,28 @@ public class HeartbeatForegroundService extends Service {
         return value != null ? value.trim().toUpperCase() : "";
     }
 
+    public static boolean isRunning() {
+        return serviceRunning;
+    }
+
+    public static void setRecoveryEnabled(Context context, boolean enabled) {
+        if (context == null) return;
+        preferences(context).edit().putBoolean(RECOVERY_ENABLED_KEY, enabled).commit();
+    }
+
+    public static boolean isRecoveryEnabled(Context context) {
+        return context != null &&
+                preferences(context).getBoolean(RECOVERY_ENABLED_KEY, true);
+    }
+
+    public static boolean hasValidRecoverySession(Context context) {
+        return context != null &&
+                isValidDeviceId(getDeviceId(context)) &&
+                isValidUid(getUid(context)) &&
+                isEmailPasswordToken(getToken(context), getUid(context)) &&
+                !getRefreshToken(context).isEmpty();
+    }
+
     public static void saveUid(Context context, String uid) {
         if (context == null || uid == null) return;
         preferences(context).edit().putString("uid", uid.trim()).apply();
@@ -513,34 +551,28 @@ public class HeartbeatForegroundService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
-        String deviceId = getDeviceId(this);
-        if (!isValidDeviceId(deviceId) || !isValidUid(getUid(this)) ||
-                getToken(this).isEmpty() ||
-                getRefreshToken(this).isEmpty()) return;
+    }
 
-        Intent serviceIntent = new Intent(getApplicationContext(), HeartbeatForegroundService.class)
-                .setAction(ACTION_START)
-                .putExtra(EXTRA_DEVICE_ID, deviceId)
-                .putExtra(EXTRA_UID, getUid(this))
-                .putExtra(EXTRA_PARENT_UID, getParentUid(this))
-                .putExtra(EXTRA_TOKEN, getToken(this))
-                .putExtra(EXTRA_REFRESH_TOKEN, getRefreshToken(this))
-                .putExtra(EXTRA_API_KEY, getApiKey(this))
-                .putExtra(EXTRA_DATABASE_URL, getDatabaseURL(this));
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                getApplicationContext().startForegroundService(serviceIntent);
-            } else {
-                getApplicationContext().startService(serviceIntent);
-            }
-        } catch (RuntimeException error) {
-            Log.w(TAG, "Unable to restart the heartbeat service after task removal.", error);
+    @Override
+    public void onTimeout(int startId, int foregroundServiceType) {
+        super.onTimeout(startId, foregroundServiceType);
+        if ((foregroundServiceType & ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) == 0) return;
+        Log.w(TAG, "Android ended the dataSync foreground service time allowance.");
+        running = false;
+        serviceRunning = false;
+        handler.removeCallbacks(heartbeatLoop);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } else {
+            stopForeground(true);
         }
+        stopSelf(startId);
     }
 
     @Override
     public void onDestroy() {
         running = false;
+        serviceRunning = false;
         handler.removeCallbacks(heartbeatLoop);
         if (io != null) {
             io.shutdownNow();

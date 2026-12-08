@@ -18,6 +18,7 @@ import android.os.Looper;
 import android.util.Log;
 import android.util.Base64;
 import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import com.kidguard.app.MainActivity;
@@ -62,6 +63,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public class CameraForegroundService extends Service {
     public static final String ACTION_START = "com.kidguard.app.camera_service.START";
+    public static final String ACTION_RESTORE = "com.kidguard.app.camera_service.RESTORE";
     public static final String ACTION_STOP = "com.kidguard.app.camera_service.STOP";
     public static final String ACTION_SWITCH_CAMERA = "com.kidguard.app.camera_service.SWITCH_CAMERA";
     public static final String ACTION_EVENT = "com.kidguard.app.camera_service.EVENT";
@@ -84,7 +86,8 @@ public class CameraForegroundService extends Service {
     private static final int SCREEN_NOTIFICATION_ID = 4105;
     private static final long SIGNAL_POLL_MS = 1200;
     private static final String RESTART_PREFS = "native_camera_service";
-    private static final String RESTART_CONFIG_KEY = "encrypted_config";
+    private static final String CAMERA_RESTART_CONFIG_KEY = "encrypted_config";
+    private static final String AUDIO_RESTART_CONFIG_KEY = "encrypted_audio_config";
     private static final String RESTART_KEY_ALIAS = "native_camera_service_config";
     private static boolean peerConnectionFactoryInitialized;
     private static final ConcurrentHashMap<String, String> ACTIVE_STREAMS = new ConcurrentHashMap<>();
@@ -119,9 +122,48 @@ public class CameraForegroundService extends Service {
         return pairingCode != null && pairingCode.equals(ACTIVE_STREAMS.get(streamMode));
     }
 
+    public static boolean restartSavedStream(Context context, String streamMode) {
+        if (context == null || (!"camera".equals(streamMode) && !"audio".equals(streamMode))) return true;
+        if (!HeartbeatForegroundService.isRecoveryEnabled(context) || ACTIVE_STREAMS.containsKey(streamMode)) {
+            return true;
+        }
+        String key = restartConfigKey(streamMode);
+        String encryptedConfig = context.getSharedPreferences(RESTART_PREFS, MODE_PRIVATE)
+                .getString(key, null);
+        if (encryptedConfig == null) return true;
+
+        Class<? extends CameraForegroundService> serviceClass =
+                "audio".equals(streamMode) ? AudioForegroundService.class : CameraForegroundService.class;
+        Intent serviceIntent = new Intent(context, serviceClass).setAction(ACTION_RESTORE);
+        try {
+            ContextCompat.startForegroundService(context.getApplicationContext(), serviceIntent);
+            return true;
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Unable to restart the saved " + streamMode + " stream.", error);
+            return false;
+        }
+    }
+
+    public static void clearSavedStreamConfigurations(Context context) {
+        if (context == null) return;
+        context.getSharedPreferences(RESTART_PREFS, MODE_PRIVATE)
+                .edit()
+                .remove(CAMERA_RESTART_CONFIG_KEY)
+                .remove(AUDIO_RESTART_CONFIG_KEY)
+                .commit();
+    }
+
+    public static void clearSavedStreamConfiguration(Context context, String streamMode) {
+        if (context == null || !isRestartableMode(streamMode)) return;
+        context.getSharedPreferences(RESTART_PREFS, MODE_PRIVATE)
+                .edit()
+                .remove(restartConfigKey(streamMode))
+                .commit();
+    }
+
     @Override
     public synchronized int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null) {
+        if (intent == null || ACTION_RESTORE.equals(intent.getAction())) {
             try {
                 intent = restoreCameraConfiguration();
             } catch (Exception error) {
@@ -129,7 +171,7 @@ public class CameraForegroundService extends Service {
                 clearRestartConfiguration();
                 sendStatus("error", "The saved camera stream configuration could not be restored.");
                 stopSelf(startId);
-                return "camera".equals(mode) ? START_STICKY : START_NOT_STICKY;
+                return isRestartableMode(mode) ? START_STICKY : START_NOT_STICKY;
             }
             if (intent == null) {
                 stopSelf(startId);
@@ -159,7 +201,7 @@ public class CameraForegroundService extends Service {
                 signalingExecutor.execute(() -> switchCamera(requestedFacing, null));
             }
             sendStatus(starting ? "starting" : "started", null);
-            return "camera".equals(mode) ? START_STICKY : START_NOT_STICKY;
+            return isRestartableMode(mode) ? START_STICKY : START_NOT_STICKY;
         }
 
         stopped = false;
@@ -186,9 +228,9 @@ public class CameraForegroundService extends Service {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
-        if ("camera".equals(mode)) {
+        if ("camera".equals(mode) || "audio".equals(mode)) {
             try {
-                persistCameraConfiguration(intent);
+                persistRestartConfiguration(intent);
             } catch (Exception error) {
                 Log.e(TAG, "Unable to persist the encrypted camera configuration.", error);
                 sendStatus("error", "Unable to securely save the camera stream configuration.");
@@ -198,8 +240,10 @@ public class CameraForegroundService extends Service {
         } else if ("screen".equals(mode)) {
             clearRestartConfiguration();
         }
-        if (!"screen".equals(mode) && !"camera".equals(mode) && !"audio".equals(mode)) {
+        if (!isRestartableMode(mode) ||
+                ("audio".equals(mode) != (this instanceof AudioForegroundService))) {
             sendStatus("error", "Unsupported native stream mode.");
+            clearRestartConfiguration();
             stopSelf(startId);
             return START_NOT_STICKY;
         }
@@ -242,7 +286,15 @@ public class CameraForegroundService extends Service {
         starting = true;
         Intent startIntent = intent;
         signalingExecutor.execute(() -> startStreaming(startIntent));
-        return "camera".equals(mode) ? START_STICKY : START_NOT_STICKY;
+        return isRestartableMode(mode) ? START_STICKY : START_NOT_STICKY;
+    }
+
+    private static boolean isRestartableMode(String streamMode) {
+        return "camera".equals(streamMode) || "audio".equals(streamMode);
+    }
+
+    private static String restartConfigKey(String streamMode) {
+        return "audio".equals(streamMode) ? AUDIO_RESTART_CONFIG_KEY : CAMERA_RESTART_CONFIG_KEY;
     }
 
     private int notificationId() {
@@ -251,7 +303,7 @@ public class CameraForegroundService extends Service {
         return CAMERA_NOTIFICATION_ID;
     }
 
-    private void persistCameraConfiguration(Intent intent) throws Exception {
+    private void persistRestartConfiguration(Intent intent) throws Exception {
         JSONObject config = new JSONObject();
         config.put(EXTRA_CODE, intent.getStringExtra(EXTRA_CODE));
         config.put(EXTRA_UID, intent.getStringExtra(EXTRA_UID));
@@ -260,7 +312,7 @@ public class CameraForegroundService extends Service {
         config.put(EXTRA_REFRESH_TOKEN, intent.getStringExtra(EXTRA_REFRESH_TOKEN));
         config.put(EXTRA_ICE_SERVERS, intent.getStringExtra(EXTRA_ICE_SERVERS));
         config.put(EXTRA_CAMERA_FACING, intent.getStringExtra(EXTRA_CAMERA_FACING));
-        config.put(EXTRA_MODE, "camera");
+        config.put(EXTRA_MODE, mode);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateRestartKey());
         byte[] ciphertext = cipher.doFinal(config.toString().getBytes(StandardCharsets.UTF_8));
@@ -270,14 +322,15 @@ public class CameraForegroundService extends Service {
         System.arraycopy(ciphertext, 0, encrypted, iv.length, ciphertext.length);
         boolean saved = getSharedPreferences(RESTART_PREFS, MODE_PRIVATE)
                 .edit()
-                .putString(RESTART_CONFIG_KEY, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                .putString(restartConfigKey(mode), Base64.encodeToString(encrypted, Base64.NO_WRAP))
                 .commit();
         if (!saved) throw new IllegalStateException("Encrypted camera configuration could not be saved.");
     }
 
     private Intent restoreCameraConfiguration() throws Exception {
+        String expectedMode = this instanceof AudioForegroundService ? "audio" : "camera";
         SharedPreferences preferences = getSharedPreferences(RESTART_PREFS, MODE_PRIVATE);
-        String encoded = preferences.getString(RESTART_CONFIG_KEY, null);
+        String encoded = preferences.getString(restartConfigKey(expectedMode), null);
         if (encoded == null) return null;
         byte[] encrypted = Base64.decode(encoded, Base64.NO_WRAP);
         int ivLength = 12;
@@ -289,7 +342,10 @@ public class CameraForegroundService extends Service {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, getOrCreateRestartKey(), new GCMParameterSpec(128, iv));
         JSONObject config = new JSONObject(new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8));
-        Intent restored = new Intent(this, CameraForegroundService.class);
+        if (!expectedMode.equals(config.optString(EXTRA_MODE))) {
+            throw new IllegalArgumentException("Saved stream mode does not match the service.");
+        }
+        Intent restored = new Intent(this, getClass());
         restored.setAction(ACTION_START);
         restored.putExtra(EXTRA_CODE, config.getString(EXTRA_CODE));
         restored.putExtra(EXTRA_UID, config.getString(EXTRA_UID));
@@ -298,7 +354,7 @@ public class CameraForegroundService extends Service {
         restored.putExtra(EXTRA_REFRESH_TOKEN, config.getString(EXTRA_REFRESH_TOKEN));
         restored.putExtra(EXTRA_ICE_SERVERS, config.getString(EXTRA_ICE_SERVERS));
         restored.putExtra(EXTRA_CAMERA_FACING, config.optString(EXTRA_CAMERA_FACING, "back"));
-        restored.putExtra(EXTRA_MODE, "camera");
+        restored.putExtra(EXTRA_MODE, expectedMode);
         return restored;
     }
 
@@ -319,10 +375,9 @@ public class CameraForegroundService extends Service {
     }
 
     private void clearRestartConfiguration() {
-        if (getClass() != CameraForegroundService.class) return;
         getSharedPreferences(RESTART_PREFS, MODE_PRIVATE)
                 .edit()
-                .remove(RESTART_CONFIG_KEY)
+                .remove(restartConfigKey(this instanceof AudioForegroundService ? "audio" : "camera"))
                 .apply();
     }
 
@@ -762,12 +817,21 @@ public class CameraForegroundService extends Service {
     }
 
     private synchronized void stopStreaming(String finalStatus, boolean publishStopState) {
+        stopStreaming(finalStatus, publishStopState, true);
+    }
+
+    private synchronized void stopStreaming(
+            String finalStatus,
+            boolean publishStopState,
+            boolean clearRestartConfiguration
+    ) {
         if (stopped) return;
         stopped = true;
         starting = false;
-        if ("camera".equals(mode)) clearRestartConfiguration();
+        if (clearRestartConfiguration && isRestartableMode(mode)) clearRestartConfiguration();
         if (mode != null && code != null) ACTIVE_STREAMS.remove(mode, code);
         if (signalingPoll != null) mainHandler.removeCallbacks(signalingPoll);
+        boolean stopUpdateQueued = false;
         try {
             if (publishStopState && database != null && code != null && mode != null) {
                 JSONObject status = new JSONObject();
@@ -788,6 +852,7 @@ public class CameraForegroundService extends Service {
                         client.clearCredentials();
                     }
                 });
+                stopUpdateQueued = true;
             }
         } catch (Exception error) {
             Log.e(TAG, "Unable to prepare stream stop update.", error);
@@ -812,7 +877,7 @@ public class CameraForegroundService extends Service {
         if (audioSource != null) { audioSource.dispose(); audioSource = null; }
         if (textureHelper != null) { textureHelper.dispose(); textureHelper = null; }
         if (eglBase != null) { eglBase.release(); eglBase = null; }
-        if (!publishStopState && database != null) {
+        if (database != null && !stopUpdateQueued) {
             database.clearCredentials();
         }
         stopForeground(true);
@@ -874,7 +939,7 @@ public class CameraForegroundService extends Service {
 
     @Override
     public void onDestroy() {
-        if (!stopped) stopStreaming("stopped");
+        if (!stopped) stopStreaming("error", false, false);
         signalingExecutor.shutdown();
         if (factory != null) {
             factory.dispose();

@@ -70,6 +70,7 @@ public class MediaProjectionForegroundService extends Service {
     private HandlerThread captureThread;
     private Handler captureHandler;
     private volatile boolean stopping;
+    private volatile boolean stopStateWritePending;
     private long lastFrameAt;
     private String pairingCode;
     private FirebaseRtdbRestClient database;
@@ -370,6 +371,7 @@ public class MediaProjectionForegroundService extends Service {
         commandHandler.removeCallbacks(commandPoll);
         captureActive = false;
         activePairingCode = null;
+        boolean stopUpdateQueued = false;
         if (publishStopState && database != null && pairingCode != null) {
             try {
                 JSONObject payload = new JSONObject();
@@ -379,6 +381,7 @@ public class MediaProjectionForegroundService extends Service {
                 payload.put("stoppedAt", System.currentTimeMillis());
                 FirebaseRtdbRestClient client = database;
                 String code = pairingCode;
+                stopStateWritePending = true;
                 rtdbExecutor.execute(() -> {
                     try {
                         client.patch("devices/" + code + "/screen", payload);
@@ -386,12 +389,16 @@ public class MediaProjectionForegroundService extends Service {
                         Log.e(TAG, "Failed to publish screen stop state.", error);
                     } finally {
                         client.clearCredentials();
+                        stopStateWritePending = false;
                     }
                 });
+                stopUpdateQueued = true;
             } catch (Exception error) {
+                stopStateWritePending = false;
                 Log.e(TAG, "Failed to prepare screen stop state.", error);
             }
-        } else if (database != null) {
+        }
+        if (database != null && !stopUpdateQueued) {
             database.clearCredentials();
         }
         if (virtualDisplay != null) {
@@ -477,11 +484,12 @@ public class MediaProjectionForegroundService extends Service {
 
     @Override
     public void onDestroy() {
-        captureActive = false;
-        activePairingCode = null;
         if (mediaProjection != null || imageReader != null) {
-            sendStatus("stopped", null);
-            stopCapture(true, true);
+            sendStatus("error", "Screen capture service ended unexpectedly.");
+            stopCapture(true, false);
+        }
+        if (database != null && !stopStateWritePending) {
+            database.clearCredentials();
         }
         rtdbExecutor.shutdown();
         super.onDestroy();

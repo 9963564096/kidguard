@@ -3,5 +3,4 @@
     android:accessibilityFlags="flagIncludeNotImportantViews|flagReportViewIds"
     android:canRetrieveWindowContent="true"
     android:notificationTimeout="100"
-    android:accessibilityFeedbackType="feedbackGeneric"
-    android:settingsActivity="com.kidguard.child.ui.SettingsActivity" />
+    android:accessibilityFeedbackType="feedbackGeneric" />

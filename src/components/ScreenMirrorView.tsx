@@ -272,6 +272,21 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
 
   }, [isMirroring, parentUid, cleanupStream]);
 
+  useEffect(() => {
+    if (!isMirroring) return;
+    if (!deviceLive) {
+      cleanupStream();
+      setStreamSource('none');
+      setScreenData(null);
+      setLastFrameTime(null);
+      setIsWaitingForStream(false);
+      setConnectionState('offline');
+      setStatusMessage('Child device offline or heartbeat stale. Retry when the child is online.');
+      return;
+    }
+    if (connectionState === 'offline') startStreamListening();
+  }, [connectionState, deviceLive, isMirroring, cleanupStream, startStreamListening]);
+
   // Launch stream listening whenever current device or mirroring toggle changes
   useEffect(() => {
     if (isMirroring && currentDevice) {
@@ -289,7 +304,6 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
     currentDevice?.childId,
     currentDevice?.pairingCode,
     currentDevice?.deviceId,
-    deviceLive,
     isMirroring,
     startStreamListening,
     cleanupStream,
@@ -507,7 +521,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
                   isLiveStreamActive
                     ? 'bg-emerald-400 animate-pulse shadow-[0_0_8px_#34d399]'
                     : !deviceLive
-                    ? 'Child Offline / Disconnected'
+                    ? 'bg-rose-400'
                     : isWaitingForDisplay
                     ? 'bg-amber-400 animate-ping'
                     : 'bg-amber-400'
@@ -708,7 +722,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
                 <span>•</span>
                 <span className="flex items-center gap-1">
                   <Clock className="w-3 h-3" />
-                  Synced {Math.round((Date.now() - lastFrameTime) / 1000)}s ago
+                  Synced {Math.round((clockNow - lastFrameTime) / 1000)}s ago
                 </span>
               </>
             )}
