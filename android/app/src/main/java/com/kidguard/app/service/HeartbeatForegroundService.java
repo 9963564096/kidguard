@@ -21,18 +21,13 @@ import androidx.core.app.NotificationCompat;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
 import java.net.URL;
-import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class HeartbeatForegroundService extends Service {
     public static final String ACTION_START = "com.kidguard.app.heartbeat.START";
@@ -50,16 +45,15 @@ public class HeartbeatForegroundService extends Service {
     private static final String CHANNEL_ID = "hb";
     private static final int NOTIFICATION_ID = 1042;
     private static final String RECOVERY_ENABLED_KEY = "recoveryEnabled";
-    private static final long INTERVAL_MS = 20_000L;
-    private static final long TOKEN_LIFETIME_MS = 50 * 60_000L;
+    private static final long INTERVAL_MS = 15_000L;
     private static final String DB_URL =
             "https://kidguard-3b499-default-rtdb.asia-southeast1.firebasedatabase.app";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private ExecutorService io;
     private volatile boolean running;
-    private volatile String cachedToken = "";
-    private volatile long tokenExpiresAt;
+    private volatile FirebaseRtdbRestClient database;
+    private final AtomicBoolean heartbeatPending = new AtomicBoolean();
     private static volatile boolean serviceRunning;
 
     private final Runnable heartbeatLoop = new Runnable() {
@@ -118,9 +112,7 @@ public class HeartbeatForegroundService extends Service {
                 saveParentUid(this, parentUid);
             }
             if (token != null && !token.trim().isEmpty()) {
-                cachedToken = token.trim();
-                tokenExpiresAt = System.currentTimeMillis() + TOKEN_LIFETIME_MS;
-                saveToken(this, cachedToken);
+                saveToken(this, token.trim());
             }
             if (refreshToken != null && !refreshToken.trim().isEmpty()) {
                 saveRefreshToken(this, refreshToken.trim());
@@ -136,6 +128,18 @@ public class HeartbeatForegroundService extends Service {
         if (!isValidDeviceId(getDeviceId(this)) || !isValidUid(getUid(this)) ||
                 !isEmailPasswordToken(getToken(this), getUid(this)) ||
                 getRefreshToken(this).isEmpty()) {
+            stopServiceCleanly();
+            return START_NOT_STICKY;
+        }
+        try {
+            database = new FirebaseRtdbRestClient(
+                    getApiKey(this),
+                    getDatabaseURL(this),
+                    getRefreshToken(this),
+                    getUid(this)
+            );
+        } catch (IllegalArgumentException error) {
+            Log.e(TAG, "Invalid Firebase heartbeat configuration.", error);
             stopServiceCleanly();
             return START_NOT_STICKY;
         }
@@ -165,8 +169,7 @@ public class HeartbeatForegroundService extends Service {
         running = false;
         serviceRunning = false;
         handler.removeCallbacks(heartbeatLoop);
-        cachedToken = "";
-        tokenExpiresAt = 0;
+        database = null;
         boolean sessionCleared = preferences(this).edit()
                 .putBoolean(RECOVERY_ENABLED_KEY, false)
                 .remove("t")
@@ -184,184 +187,58 @@ public class HeartbeatForegroundService extends Service {
         stopSelf();
     }
 
-    private String resolveToken(boolean forceRefresh) {
-        long now = System.currentTimeMillis();
-        if (!forceRefresh && !cachedToken.isEmpty() && now < tokenExpiresAt) {
-            return cachedToken;
-        }
-
-        String stored = getToken(this);
-        if (!forceRefresh && !stored.isEmpty() && now < tokenExpiresAt) {
-            cachedToken = stored;
-            return stored;
-        }
-
-        String refreshToken = getRefreshToken(this);
-        String apiKey = getApiKey(this);
-        if (!refreshToken.isEmpty() && !apiKey.isEmpty()) {
-            try {
-                JSONObject refreshed = refreshIdToken(apiKey, refreshToken);
-                String freshToken = refreshed.optString("id_token", "");
-                if (isEmailPasswordToken(freshToken, getUid(this))) {
-                    cachedToken = freshToken;
-                    tokenExpiresAt = System.currentTimeMillis() + TOKEN_LIFETIME_MS;
-                    saveToken(this, freshToken);
-                    String rotatedRefreshToken = refreshed.optString("refresh_token", "");
-                    if (!rotatedRefreshToken.isEmpty()) {
-                        saveRefreshToken(this, rotatedRefreshToken);
-                    }
-                    return freshToken;
-                }
-                Log.w(TAG, "Firebase token refresh did not return a valid Email & Password session.");
-            } catch (IOException | JSONException error) {
-                Log.w(TAG, "Unable to refresh the Firebase ID token.", error);
-            }
-        }
-
-        if (!stored.isEmpty()) {
-            cachedToken = stored;
-            return stored;
-        }
-        return "";
-    }
-
-    private JSONObject refreshIdToken(String apiKey, String refreshToken)
-            throws IOException, JSONException {
-        HttpURLConnection connection = null;
-        try {
-            URL url = new URL(
-                    "https://securetoken.googleapis.com/v1/token?key=" +
-                            URLEncoder.encode(apiKey, StandardCharsets.UTF_8.name())
-            );
-            connection = (HttpURLConnection) url.openConnection();
-            connection.setRequestMethod("POST");
-            connection.setConnectTimeout(6000);
-            connection.setReadTimeout(6000);
-            connection.setDoOutput(true);
-            connection.setRequestProperty(
-                    "Content-Type",
-                    "application/x-www-form-urlencoded"
-            );
-
-            String formBody = "grant_type=refresh_token&refresh_token=" +
-                    URLEncoder.encode(refreshToken, StandardCharsets.UTF_8.name());
-            try (OutputStream output = connection.getOutputStream()) {
-                output.write(formBody.getBytes(StandardCharsets.UTF_8));
-            }
-            int status = connection.getResponseCode();
-            if (status < 200 || status >= 300) {
-                throw new IOException("Firebase token refresh failed with HTTP " + status + ".");
-            }
-            JSONObject tokens = new JSONObject(readAll(connection.getInputStream()));
-            if (!getUid(this).equals(tokens.optString("user_id")) ||
-                    !isEmailPasswordToken(tokens.optString("id_token"), getUid(this))) {
-                throw new IOException("Firebase refresh token does not belong to this Email & Password user.");
-            }
-            return tokens;
-        } finally {
-            if (connection != null) connection.disconnect();
-        }
-    }
-
     private void sendHeartbeatAsync(String deviceId) {
         if (io == null || io.isShutdown()) {
             io = Executors.newSingleThreadExecutor();
         }
+        FirebaseRtdbRestClient client = database;
+        if (client == null) {
+            Log.w(TAG, "Skipping heartbeat because the Firebase client is not initialized.");
+            return;
+        }
+        if (!heartbeatPending.compareAndSet(false, true)) return;
         try {
             io.execute(() -> {
-                if (!running) return;
-                String token = resolveToken(false);
-                if (!running) return;
-                if (!isEmailPasswordToken(token, getUid(this))) {
-                    Log.w(TAG, "Skipping heartbeat without a valid Email & Password Firebase session.");
-                    return;
-                }
-                int status = patchHeartbeat(deviceId, token);
-                if (status == 401 || status == 403) {
+                try {
                     if (!running) return;
-                    token = resolveToken(true);
+                    JSONObject heartbeat = heartbeatPayload(System.currentTimeMillis());
+                    client.patch("devices/" + deviceId, heartbeat);
                     if (!running) return;
-                    status = patchHeartbeat(deviceId, token);
-                }
-                if (status < 200 || status >= 300) {
-                    Log.w(TAG, "Heartbeat request failed with HTTP status " + status + ".");
-                    return;
-                }
-                if (!running) return;
-                String parentUid = getParentUid(this);
-                if (!parentUid.isEmpty()) {
-                    int parentStatus = patchParentPresence(parentUid, deviceId, token);
-                    if (parentStatus < 200 || parentStatus >= 300) {
-                        Log.w(TAG, "Parent device presence request failed with HTTP status " + parentStatus + ".");
+                    String parentUid = getParentUid(this);
+                    if (!parentUid.isEmpty()) {
+                        client.patch(
+                                "parents/" + parentUid + "/children/" + deviceId,
+                                heartbeat
+                        );
                     }
+                } catch (IOException | JSONException error) {
+                    Log.w(TAG, "Unable to send the device heartbeat.", error);
+                } finally {
+                    String rotatedRefreshToken = client.getRefreshToken();
+                    if (running && !rotatedRefreshToken.isEmpty()) {
+                        saveRefreshToken(this, rotatedRefreshToken);
+                    }
+                    heartbeatPending.set(false);
                 }
             });
         } catch (RejectedExecutionException error) {
+            heartbeatPending.set(false);
             if (running) Log.w(TAG, "Heartbeat request could not be queued.", error);
         }
     }
 
-    private int patchHeartbeat(String deviceId, String token) {
-        long now = System.currentTimeMillis();
-        String body = "{\"online\":true,\"isOnline\":true,\"lastHeartbeat\":" + now +
-                ",\"ts\":" + now +
-                ",\"presence\":{\"online\":true,\"heartbeatAt\":" + now + ",\"lastSeen\":" + now + "}}";
-        return patchJson("devices/" + deviceId, token, body);
-    }
-
-    private int patchParentPresence(String parentUid, String deviceId, String token) {
-        long now = System.currentTimeMillis();
-        String body = "{\"online\":true,\"isOnline\":true,\"lastHeartbeat\":" + now +
-                ",\"lastSeen\":" + now + ",\"ts\":" + now +
-                ",\"presence\":{\"online\":true,\"heartbeatAt\":" + now + ",\"lastSeen\":" + now + "}}";
-        return patchJson(
-                "parents/" + parentUid + "/children/" + deviceId,
-                token,
-                body
-        );
-    }
-
-    private int patchJson(String path, String token, String body) {
-        HttpURLConnection connection = null;
-        try {
-            String query = token.isEmpty()
-                    ? ""
-                    : "?auth=" + URLEncoder.encode(token, StandardCharsets.UTF_8.name());
-            String databaseURL = getDatabaseURL(this);
-            URL url = new URL(
-                    databaseURL.replaceAll("/+$", "") + "/" + path + ".json" + query
-            );
-            connection = (HttpURLConnection) url.openConnection();
-            connection.setRequestMethod("POST");
-            connection.setConnectTimeout(6000);
-            connection.setReadTimeout(6000);
-            connection.setDoOutput(true);
-            connection.setRequestProperty("X-HTTP-Method-Override", "PATCH");
-            connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-
-            try (OutputStream output = connection.getOutputStream()) {
-                output.write(body.getBytes(StandardCharsets.UTF_8));
-            }
-            return connection.getResponseCode();
-        } catch (IOException error) {
-            Log.w(TAG, "Unable to send the device heartbeat.", error);
-            return -1;
-        } finally {
-            if (connection != null) connection.disconnect();
-        }
-    }
-
-    private static String readAll(InputStream input) throws IOException {
-        if (input == null) return "";
-        StringBuilder result = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(input, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                result.append(line);
-            }
-        }
-        return result.toString();
+    private static JSONObject heartbeatPayload(long now) throws JSONException {
+        JSONObject presence = new JSONObject()
+                .put("online", true)
+                .put("heartbeatAt", now)
+                .put("lastSeen", now);
+        return new JSONObject()
+                .put("online", true)
+                .put("isOnline", true)
+                .put("lastHeartbeat", now)
+                .put("lastSeen", now)
+                .put("ts", now)
+                .put("presence", presence);
     }
 
     private static SharedPreferences preferences(Context context) {
@@ -550,6 +427,10 @@ public class HeartbeatForegroundService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
+        if (isRecoveryEnabled(this) && hasValidRecoverySession(this)) {
+            Log.i(TAG, "Task removed; ensuring heartbeat recovery is scheduled.");
+            HeartbeatWorkScheduler.ensureScheduled(this);
+        }
         super.onTaskRemoved(rootIntent);
     }
 
@@ -561,6 +442,10 @@ public class HeartbeatForegroundService extends Service {
         running = false;
         serviceRunning = false;
         handler.removeCallbacks(heartbeatLoop);
+        database = null;
+        if (isRecoveryEnabled(this) && hasValidRecoverySession(this)) {
+            HeartbeatWorkScheduler.ensureScheduled(this);
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } else {
@@ -574,6 +459,7 @@ public class HeartbeatForegroundService extends Service {
         running = false;
         serviceRunning = false;
         handler.removeCallbacks(heartbeatLoop);
+        database = null;
         if (io != null) {
             io.shutdownNow();
             io = null;

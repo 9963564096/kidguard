@@ -449,6 +449,7 @@ export const pairChildDevice = async (parentUid: string, code: string, customMod
   await update(ref(db), sanitizeForRTDB({
     [`parents/${parentUid}/children/${deviceId}`]: deviceRecord,
     [`devices/${deviceId}`]: deviceRecord,
+    [`devices/${c}`]: deviceRecord,
     [`devices/${c}/childId`]: childId,
     [`devices/${c}/deviceId`]: deviceId,
     [`devices/${c}/parentUid`]: parentUid,
@@ -564,11 +565,18 @@ export const subscribeToChildDevices = (
               ...(stableSnap.val() || {}),
               childId: deviceId,
               deviceId,
+              parentUid,
             };
-            return update(ref(db), {
+            const pairingCode = norm(migrated.pairingCode || "");
+            const updates: Record<string, unknown> = {
               [`parents/${parentUid}/children/${deviceId}`]: migrated,
               [`parents/${parentUid}/children/${key}`]: null,
-            });
+              [`devices/${deviceId}`]: migrated,
+            };
+            if (pairingCode) {
+              updates[`devices/${pairingCode}`] = migrated;
+            }
+            return update(ref(db), updates);
           }).catch((error) => {
             console.error("Child device record migration failed:", error);
           }).finally(() => migratingKeys.delete(key));

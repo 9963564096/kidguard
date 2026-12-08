@@ -20,6 +20,8 @@ final class FirebaseRtdbRestClient {
             "https://kidguard-3b499-default-rtdb.asia-southeast1.firebasedatabase.app";
     private static final int MAX_ATTEMPTS = 3;
     private static final long INITIAL_RETRY_DELAY_MS = 500;
+    private static final int CONNECTION_TIMEOUT_MS = 12_000;
+    private static final int READ_TIMEOUT_MS = 12_000;
     private final String apiKey;
     private final String databaseUrl;
     private final String expectedUid;
@@ -47,6 +49,10 @@ final class FirebaseRtdbRestClient {
         refreshToken = "";
         idToken = null;
         idTokenExpiresAt = 0;
+    }
+
+    synchronized String getRefreshToken() {
+        return refreshToken;
     }
 
     synchronized JSONObject get(String path) throws IOException {
@@ -103,8 +109,8 @@ final class FirebaseRtdbRestClient {
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         try {
             connection.setRequestMethod(method);
-            connection.setConnectTimeout(8000);
-            connection.setReadTimeout(8000);
+            connection.setConnectTimeout(CONNECTION_TIMEOUT_MS);
+            connection.setReadTimeout(READ_TIMEOUT_MS);
             connection.setRequestProperty("Accept", "application/json");
             if (body != null) {
                 connection.setDoOutput(true);

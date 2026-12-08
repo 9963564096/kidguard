@@ -93,5 +93,36 @@ void main() {
       expect(emptyDevice.lastSeen, isNull);
       expect(emptyDevice.heartbeatAt, isNull);
     });
+
+    test('uses nested presence online state when the root field is absent', () {
+      final device = ChildDevice.fromMap('device-id', {
+        'presence': {
+          'online': true,
+          'heartbeatAt': DateTime.now().millisecondsSinceEpoch,
+        },
+      });
+
+      expect(device.isOnline, isTrue);
+    });
+
+    test('allows a delayed heartbeat within the 60-second stale window', () {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final device = ChildDevice.fromMap('device-id', {
+        'online': true,
+        'lastHeartbeat': now - 50000,
+      });
+
+      expect(device.isOnline, isTrue);
+    });
+
+    test('marks a heartbeat older than 60 seconds offline', () {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final device = ChildDevice.fromMap('device-id', {
+        'online': true,
+        'lastHeartbeat': now - 61000,
+      });
+
+      expect(device.isOnline, isFalse);
+    });
   });
 }

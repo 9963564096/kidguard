@@ -39,6 +39,7 @@ class ChildViewModel extends ChangeNotifier {
   bool _isPaired = false; // Strictly starts unpaired until claimed in RTDB
   Timer? _pairingCheckTimer;
   Timer? _heartbeatTimer;
+  bool _heartbeatWriteInFlight = false;
   String? _parentUid;
   String? _accountUid;
   String? _childUid;
@@ -449,8 +450,7 @@ class ChildViewModel extends ChangeNotifier {
     });
   }
 
-  /// Publishes pairing record into Firebase RTDB under the parent's specific account path
-  /// (Used for heartbeat and telemetry updates after pairing)
+  /// Publishes battery and device telemetry under the paired parent's record.
   Future<void> _publishTelemetryUpdate() async {
     if (_parentUid == null || !_isPaired) return;
     
@@ -464,10 +464,6 @@ class ChildViewModel extends ChangeNotifier {
     };
 
     await _rtdbClient.updatePath('parents/$_parentUid/children/$_childId/telemetry', telemetry);
-    await _rtdbClient.updatePath('parents/$_parentUid/children/$_childId/presence', {
-      'online': true,
-      'heartbeatAt': now,
-    });
   }
 
   /// Actively checks if a parent has claimed the pairing code in RTDB
@@ -670,36 +666,49 @@ class ChildViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Heartbeat ticker keeps device presence alive under /devices/{code}/presence and parent's path
+  /// Publishes one epoch-millisecond heartbeat to the device and paired-parent records.
   void _startHeartbeat() {
     _heartbeatTimer?.cancel();
-    _heartbeatTimer = Timer.periodic(const Duration(seconds: 30), (_) async {
+    Future<void> publishHeartbeat() async {
+      if (_heartbeatWriteInFlight) return;
+      _heartbeatWriteInFlight = true;
       final now = DateTime.now().millisecondsSinceEpoch;
-      final presence = {
+      final heartbeat = <String, Object?>{
         'online': true,
-        'heartbeatAt': now,
+        'isOnline': true,
+        'lastHeartbeat': now,
         'lastSeen': now,
+        'ts': now,
+        'presence': {
+          'online': true,
+          'heartbeatAt': now,
+          'lastSeen': now,
+        },
       };
-      
-      await _rtdbClient.updatePath('devices/$_deviceId/presence', presence);
-      await _rtdbClient.updatePath('devices/$_pairingCode/presence', presence);
-      if (_parentUid != null && _childId != null) {
-        await _rtdbClient.updatePath('parents/$_parentUid/children/$_childId/presence', presence);
+      final updates = <String, Object?>{};
+      heartbeat.forEach((key, value) {
+        updates['devices/$_deviceId/$key'] = value;
+      });
+      if (_isPaired && _parentUid != null && _childId != null) {
+        heartbeat.forEach((key, value) {
+          updates['parents/$_parentUid/children/$_childId/$key'] = value;
+        });
       }
 
-      if (_batteryLevel != null) {
-        final telemetry = {
-          'batteryLevel': _batteryLevel,
-          'isCharging': _isCharging,
-          'updatedAt': now,
-        };
-        await _rtdbClient.updatePath('devices/$_deviceId/telemetry', telemetry);
-        await _rtdbClient.updatePath('devices/$_pairingCode/telemetry', telemetry);
-        if (_parentUid != null && _childId != null) {
-          await _rtdbClient.updatePath('parents/$_parentUid/children/$_childId/telemetry', telemetry);
-        }
+      try {
+        await FirebaseDatabase.instance.ref().update(updates);
+      } catch (error) {
+        debugPrint('RTDB heartbeat update failed: $error');
+      } finally {
+        _heartbeatWriteInFlight = false;
       }
-    });
+    }
+
+    unawaited(publishHeartbeat());
+    _heartbeatTimer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => unawaited(publishHeartbeat()),
+    );
   }
 
   // Feature Toggle Handlers

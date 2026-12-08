@@ -59,6 +59,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
   // 3. లాస్ట్ హార్ట్బీట్ / లాస్ట్ సీన్ ఫార్మాటింగ్
   const rawHeartbeat = 
     device.lastHeartbeat || 
+    device.presence?.heartbeatAt ||
     device.lastSeen || 
     (device as any).timestamp || 
     (device as any).updatedAt;

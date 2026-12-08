@@ -118,63 +118,76 @@ export const startHeartbeat = (deviceId: string) => {
   let onRefs: ReturnType<typeof pathRef>[] = [];
   let registeredParentUid = "";
   let inFlightBeat: Promise<void> | null = null;
-  let disconnectSetupPromise = Promise.resolve();
+  const disconnectSetupPromises = new Map<string, Promise<void>>();
   void ensureAuthenticatedUser().then(() => {
     if (cancelled) return;
     const presenceRef = pathRef(id, "presence/online");
     const onlineRef = pathRef(id, "online");
     onRefs = [presenceRef, onlineRef];
     const registerDisconnect = (heartbeatRef: ReturnType<typeof pathRef>) => {
-      disconnectSetupPromise = Promise.all([
-        disconnectSetupPromise,
-        onDisconnect(heartbeatRef).set(false).catch((error) =>
-          console.error("RTDB disconnect setup failed:", error)
-        ),
-      ]).then(() => {});
+      const key = heartbeatRef.toString();
+      if (disconnectSetupPromises.has(key)) return;
+      const setup = onDisconnect(heartbeatRef).set(false).catch((error) => {
+        console.error("RTDB disconnect setup failed:", error);
+        disconnectSetupPromises.delete(key);
+        throw error;
+      });
+      disconnectSetupPromises.set(key, setup);
     };
     onRefs.forEach(registerDisconnect);
     const beat = async () => {
       if (cancelled) return;
       const now = Date.now();
+      let pendingParentDisconnectRefs: ReturnType<typeof pathRef>[] = [];
       try {
-        await update(pathRef(id), {
-          online: true,
-          isOnline: true,
-          ts: now,
-          lastHeartbeat: now,
-          presence: { online: true, heartbeatAt: now, lastSeen: now },
-        });
-      } catch (error) {
-        console.error("RTDB heartbeat failed:", error);
-        return;
-      }
-      if (cancelled) return;
-      try {
+        registerDisconnect(pathRef(id, "presence/online"));
+        registerDisconnect(pathRef(id, "online"));
         const deviceSnap = await get(pathRef(id));
         if (cancelled) return;
-        const parentUid = deviceSnap.child("parentUid").val();
-        if (!parentUid) return;
-        const childRef = ref(db, `parents/${parentUid}/children/${id}`);
-        const childPresenceRef = ref(db, `parents/${parentUid}/children/${id}/presence/online`);
-        if (registeredParentUid !== parentUid) {
+        const rawParentUid = deviceSnap.child("parentUid").val();
+        const parentUid =
+          typeof rawParentUid === "string" && rawParentUid ? rawParentUid : null;
+        let childRef: ReturnType<typeof ref> | undefined;
+        if (parentUid) {
+          childRef = ref(db, `parents/${parentUid}/children/${id}`);
+        }
+        if (childRef && registeredParentUid !== parentUid) {
+          const childPresenceRef = ref(db, `parents/${parentUid}/children/${id}/presence/online`);
           const childOnlineRef = ref(db, `parents/${parentUid}/children/${id}/online`);
           onRefs.push(childPresenceRef, childOnlineRef);
+          pendingParentDisconnectRefs = [childPresenceRef, childOnlineRef];
           registerDisconnect(childPresenceRef);
           registerDisconnect(childOnlineRef);
-          registeredParentUid = parentUid;
         }
-        await disconnectSetupPromise;
+        await Promise.all(disconnectSetupPromises.values());
         if (cancelled) return;
-        await update(childRef, {
+
+        const heartbeat = {
           online: true,
           isOnline: true,
           ts: now,
           lastHeartbeat: now,
-          lastSeen: new Date(now).toISOString(),
+          lastSeen: now,
           presence: { online: true, heartbeatAt: now, lastSeen: now },
+        };
+        const updates: Record<string, unknown> = {};
+        Object.entries(heartbeat).forEach(([key, value]) => {
+          updates[`devices/${id}/${key}`] = value;
+          if (childRef) {
+            updates[`parents/${parentUid}/children/${id}/${key}`] = value;
+          }
         });
+        try {
+          await update(ref(db), updates);
+        } catch (error) {
+          pendingParentDisconnectRefs.forEach((heartbeatRef) => {
+            disconnectSetupPromises.delete(heartbeatRef.toString());
+          });
+          throw error;
+        }
+        if (childRef && parentUid) registeredParentUid = parentUid;
       } catch (error) {
-        console.error("RTDB parent heartbeat failed:", error);
+        console.error("RTDB heartbeat failed:", error);
       }
     };
     const runBeat = () => {
@@ -194,7 +207,11 @@ export const startHeartbeat = (deviceId: string) => {
     cancelled = true;
     if (intervalId !== undefined) window.clearInterval(intervalId);
     await inFlightBeat;
-    await disconnectSetupPromise;
+    await Promise.all([...disconnectSetupPromises.values()].map((setup) =>
+      setup.catch((error) => {
+        console.error("RTDB disconnect setup failed during cleanup:", error);
+      })
+    ));
     if (auth.currentUser) {
       await Promise.all(onRefs.map((heartbeatRef) =>
         onDisconnect(heartbeatRef).cancel().catch((error) => {
@@ -249,8 +266,8 @@ const timestampMillis = (value: unknown): number | null => {
   return Number.isFinite(parsed) ? parsed : null;
 };
 
-export const isDeviceLive = (dev: any, maxAgeMs = 45000) => {
-  if (!dev || dev.online !== true) return false;
+export const isDeviceLive = (dev: any, maxAgeMs = 75000) => {
+  if (!dev || (dev.online ?? dev.presence?.online) !== true) return false;
   const heartbeatAt = [
     dev.lastHeartbeat,
     dev.presence?.heartbeatAt,

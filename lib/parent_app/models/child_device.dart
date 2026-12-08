@@ -170,7 +170,7 @@ class ChildDevice {
         data['validGps'] ??
         data['hasValidGps'];
 
-    final online = data['online'] == true;
+    final online = _asBool(data['online'] ?? presence['online']);
     final lastSeen = _asTimestampMillis(presence['lastSeen'] ?? data['lastSeen']);
     final heartbeatAt = <dynamic>[
       data['lastHeartbeat'],
@@ -191,7 +191,7 @@ class ChildDevice {
     final isLive = online &&
         heartbeatAge != null &&
         heartbeatAge >= -5000 &&
-        heartbeatAge <= 45000;
+        heartbeatAge <= 60000;
     final audioStreaming = _asBool(
       data['audioStreaming'] ?? data['isAudioStreaming'],
     );
