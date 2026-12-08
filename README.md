@@ -98,6 +98,8 @@ lib/
 ```bash
 # Web preview & build
 npm install
+cp .env.example .env
+# Set VITE_METERED_API_KEY in .env before starting the dev server.
 npm run build
 npm run dev
 
