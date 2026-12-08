@@ -22,6 +22,7 @@ import com.getcapacitor.PermissionState;
 import com.kidguard.app.service.CameraForegroundService;
 import com.kidguard.app.service.AudioForegroundService;
 import com.kidguard.app.service.HeartbeatForegroundService;
+import com.kidguard.app.service.HeartbeatWorkScheduler;
 import com.kidguard.app.service.MediaProjectionForegroundService;
 import java.util.Locale;
 
@@ -37,6 +38,8 @@ import java.util.Locale;
     }
 )
 public class NativeScreenCapturePlugin extends Plugin {
+
+    private static final String TAG = "NativeScreenCapturePlugin";
 
     private BroadcastReceiver screenCaptureReceiver;
     private boolean projectionStartPending;
