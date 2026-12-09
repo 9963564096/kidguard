@@ -648,7 +648,7 @@ const AppContent: React.FC = () => {
     ) return;
 
     let active = true;
-    NativeScreenCapture.getActiveStreams({ pairingCode: childHardwareId })
+    NativeScreenCapture.getActiveStreams({ deviceId: childHardwareId })
       .then((streams) => {
         if (!active || childSessionStoppedRef.current) return;
         if (streams.camera) {
@@ -1091,7 +1091,7 @@ const AppContent: React.FC = () => {
           !cameraVideoSenderRef.current
         ) {
           await NativeScreenCapture.switchCamera({
-            pairingCode: childHardwareId,
+            deviceId: childHardwareId,
             cameraFacing: nextFacing === 'user' ? 'front' : 'back',
           });
           cameraFacingRef.current = nextFacing;
@@ -1293,7 +1293,7 @@ const AppContent: React.FC = () => {
           if (!active || childSessionStoppedRef.current) return;
           await NativeScreenCapture.startAudioService({
             ...credentials,
-            pairingCode: childHardwareId,
+            deviceId: childHardwareId,
             parentUid: childParentUid || '',
             iceServers: JSON.stringify(rtcConfiguration.iceServers),
           });
@@ -1439,7 +1439,7 @@ const AppContent: React.FC = () => {
           const nextFacing = requestedFacing ||
             (cameraFacingRef.current === 'user' ? 'environment' : 'user');
           await NativeScreenCapture.switchCamera({
-            pairingCode: childHardwareId,
+            deviceId: childHardwareId,
             cameraFacing: nextFacing === 'user' ? 'front' : 'back',
             commandId: String(val.commandId || val.id || ''),
           });
@@ -1628,7 +1628,7 @@ const AppContent: React.FC = () => {
         if (!active) return;
         await NativeScreenCapture.startCameraService({
           ...credentials,
-          pairingCode: childHardwareId,
+          deviceId: childHardwareId,
           parentUid: childParentUid || '',
           cameraFacing: cameraFacingRef.current === 'user' ? 'front' : 'back',
           iceServers: JSON.stringify(rtcConfiguration.iceServers),
@@ -1793,7 +1793,7 @@ const AppContent: React.FC = () => {
           if (!active || childSessionStoppedRef.current) return;
           const result = await NativeScreenCapture.startCapture({
             ...credentials,
-            pairingCode: childHardwareId,
+            deviceId: childHardwareId,
             parentUid: childParentUid || '',
             iceServers: JSON.stringify(rtcConfiguration.iceServers),
           });
@@ -2105,7 +2105,7 @@ const AppContent: React.FC = () => {
   };
 
   const handleToggleAudioStream = () => {
-    if (!pairingCode) return;
+    if (!childHardwareId) return;
     const next = !audioStreamActive;
     if (!next) stopNativeAudioService();
     setAudioStreamActive(next);

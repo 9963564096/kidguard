@@ -27,7 +27,10 @@ import com.kidguard.app.service.AudioForegroundService;
 import com.kidguard.app.service.HeartbeatForegroundService;
 import com.kidguard.app.service.HeartbeatWorkScheduler;
 import com.kidguard.app.service.MediaProjectionForegroundService;
+import com.kidguard.app.service.NativeStreamBridge;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 
 @CapacitorPlugin(
     name = "NativeScreenCapture",
@@ -256,7 +259,7 @@ public class NativeScreenCapturePlugin extends Plugin {
             Class<? extends CameraForegroundService> serviceClass,
             String mode
     ) {
-        if (call.getString("pairingCode") == null ||
+        if (call.getString("deviceId") == null ||
                 !isValidFirebaseUid(call.getString("uid")) ||
                 call.getString("apiKey") == null ||
                 call.getString("databaseURL") == null ||
@@ -265,27 +268,49 @@ public class NativeScreenCapturePlugin extends Plugin {
             call.reject("Authenticated camera-stream configuration is missing.");
             return;
         }
-        Intent serviceIntent = new Intent(getContext(), serviceClass);
-        serviceIntent.setAction(CameraForegroundService.ACTION_START);
-        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_CODE, "pairingCode");
-        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_UID, "uid");
-        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_PARENT_UID, "parentUid");
-        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_API_KEY, "apiKey");
-        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_DATABASE_URL, "databaseURL");
-        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_REFRESH_TOKEN, "refreshToken");
-        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_ICE_SERVERS, "iceServers");
-        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_CAMERA_FACING, "cameraFacing");
-        serviceIntent.putExtra(CameraForegroundService.EXTRA_MODE, mode);
+        Context context = getContext();
+        if ("camera".equals(mode) &&
+                !isPermissionGranted(context, Manifest.permission.CAMERA)) {
+            call.reject("Camera permission is required to start camera streaming.");
+            return;
+        }
+        boolean hasMic = isPermissionGranted(context, Manifest.permission.RECORD_AUDIO);
+        boolean requireAudio = Boolean.TRUE.equals(call.getBoolean("requireAudioPermission", false));
+        if (("audio".equals(mode) || requireAudio) && !hasMic) {
+            call.reject("Microphone permission is required to start audio streaming.");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !isPermissionGranted(context, Manifest.permission.POST_NOTIFICATIONS)) {
+            Log.w(TAG, "Notification permission is not granted on Android 13+.");
+        }
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ContextCompat.startForegroundService(getContext(), serviceIntent);
-            } else {
-                getContext().startService(serviceIntent);
+            Map<String, Object> args = getStreamArguments(call);
+            args.put(CameraForegroundService.EXTRA_HAS_AUDIO_PERMISSION, hasMic);
+            boolean started = serviceClass == AudioForegroundService.class
+                    ? NativeStreamBridge.startAudioService(context, args)
+                    : NativeStreamBridge.startCameraService(context, args);
+            if (!started) {
+                call.reject("Unable to start the native " + mode + " stream service.");
+                return;
             }
             call.resolve();
         } catch (RuntimeException error) {
             call.reject("Unable to keep the media stream active in the background: " + error.getMessage(), error);
         }
+    }
+
+    private Map<String, Object> getStreamArguments(PluginCall call) {
+        Map<String, Object> args = new HashMap<>();
+        args.put("deviceId", call.getString("deviceId"));
+        args.put("uid", call.getString("uid"));
+        args.put("parentUid", call.getString("parentUid"));
+        args.put("apiKey", call.getString("apiKey"));
+        args.put("databaseURL", call.getString("databaseURL"));
+        args.put("refreshToken", call.getString("refreshToken"));
+        args.put("iceServers", call.getString("iceServers"));
+        args.put("cameraFacing", call.getString("cameraFacing"));
+        return args;
     }
 
     @PluginMethod
@@ -305,13 +330,13 @@ public class NativeScreenCapturePlugin extends Plugin {
     ) {
         Context context = getContext();
         CameraForegroundService.clearSavedStreamConfiguration(context, mode);
-        Intent serviceIntent = new Intent(context, serviceClass)
-                .setAction(CameraForegroundService.ACTION_STOP);
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ContextCompat.startForegroundService(context, serviceIntent);
-            } else {
-                context.startService(serviceIntent);
+            boolean stopped = serviceClass == AudioForegroundService.class
+                    ? NativeStreamBridge.stopAudioService(context)
+                    : NativeStreamBridge.stopCameraService(context);
+            if (!stopped) {
+                call.reject("Unable to stop the native " + mode + " stream service.");
+                return;
             }
             call.resolve();
         } catch (RuntimeException error) {
@@ -321,11 +346,14 @@ public class NativeScreenCapturePlugin extends Plugin {
 
     @PluginMethod
     public void getActiveStreams(PluginCall call) {
-        String pairingCode = call.getString("pairingCode");
+        String rawDeviceId = call.getString("deviceId");
+        String deviceId = rawDeviceId == null
+                ? ""
+                : rawDeviceId.trim().toUpperCase(Locale.ROOT);
         JSObject result = new JSObject();
-        result.put("camera", CameraForegroundService.isStreamingFor("camera", pairingCode));
-        result.put("audio", CameraForegroundService.isStreamingFor("audio", pairingCode));
-        result.put("screen", MediaProjectionForegroundService.isCaptureActiveFor(pairingCode));
+        result.put("camera", CameraForegroundService.isStreamingFor("camera", deviceId));
+        result.put("audio", CameraForegroundService.isStreamingFor("audio", deviceId));
+        result.put("screen", MediaProjectionForegroundService.isCaptureActiveFor(deviceId));
         call.resolve(result);
     }
 
@@ -441,26 +469,27 @@ public class NativeScreenCapturePlugin extends Plugin {
             call.reject("A valid camera facing is required.");
             return;
         }
-        String pairingCode = call.getString("pairingCode");
-        String normalizedPairingCode = pairingCode == null
+        String deviceId = call.getString("deviceId");
+        String normalizedDeviceId = deviceId == null
                 ? ""
-                : pairingCode.trim().toUpperCase(Locale.ROOT);
-        if (!normalizedPairingCode.matches("[A-Z0-9_-]{4,128}")) {
-            call.reject("A valid pairing code is required to switch the camera.");
+                : deviceId.trim().toUpperCase(Locale.ROOT);
+        if (!normalizedDeviceId.matches("[A-Z0-9_-]{4,128}")) {
+            call.reject("A valid device ID is required to switch the camera.");
             return;
         }
-        if (!CameraForegroundService.isStreamingFor("camera", normalizedPairingCode)) {
+        if (!CameraForegroundService.isStreamingFor("camera", normalizedDeviceId)) {
             call.reject("The camera stream is not active for this device.");
             return;
         }
-        Intent serviceIntent = new Intent(getContext(), CameraForegroundService.class);
-        serviceIntent.setAction(CameraForegroundService.ACTION_SWITCH_CAMERA);
-        serviceIntent.putExtra(CameraForegroundService.EXTRA_CODE, normalizedPairingCode);
-        serviceIntent.putExtra(CameraForegroundService.EXTRA_MODE, "camera");
-        serviceIntent.putExtra(CameraForegroundService.EXTRA_CAMERA_FACING, cameraFacing);
-        putStringExtra(call, serviceIntent, "commandId", "commandId");
         try {
-            getContext().startService(serviceIntent);
+            Map<String, Object> args = new HashMap<>();
+            args.put("deviceId", normalizedDeviceId);
+            args.put("cameraFacing", cameraFacing);
+            args.put("commandId", call.getString("commandId"));
+            if (!NativeStreamBridge.switchCamera(getContext(), args)) {
+                call.reject("Unable to request a native camera switch.");
+                return;
+            }
             call.resolve();
         } catch (RuntimeException error) {
             call.reject("Unable to request a native camera switch: " + error.getMessage(), error);
@@ -469,11 +498,11 @@ public class NativeScreenCapturePlugin extends Plugin {
 
     @PluginMethod
     public void startCapture(PluginCall call) {
-        String pairingCode = call.getString("pairingCode");
-        String normalizedPairingCode = pairingCode == null
+        String deviceId = call.getString("deviceId");
+        String normalizedDeviceId = deviceId == null
                 ? ""
-                : pairingCode.trim().toUpperCase(Locale.ROOT);
-        if (!normalizedPairingCode.matches("[A-Z0-9_-]{4,128}") ||
+                : deviceId.trim().toUpperCase(Locale.ROOT);
+        if (!normalizedDeviceId.matches("[A-Z0-9_-]{4,128}") ||
                 !isValidFirebaseUid(call.getString("uid")) ||
                 !hasText(call.getString("apiKey")) ||
                 !hasText(call.getString("databaseURL")) ||
@@ -487,7 +516,7 @@ public class NativeScreenCapturePlugin extends Plugin {
             return;
         }
         if (MediaProjectionForegroundService.isCaptureActive()) {
-            if (!MediaProjectionForegroundService.isCaptureActiveFor(normalizedPairingCode)) {
+            if (!MediaProjectionForegroundService.isCaptureActiveFor(normalizedDeviceId)) {
                 call.reject("A screen capture is already active for another device.");
                 return;
             }
@@ -534,8 +563,8 @@ public class NativeScreenCapturePlugin extends Plugin {
         serviceIntent.setAction(MediaProjectionForegroundService.ACTION_START);
         serviceIntent.putExtra(MediaProjectionForegroundService.EXTRA_RESULT_CODE, result.getResultCode());
         serviceIntent.putExtra(MediaProjectionForegroundService.EXTRA_RESULT_DATA, result.getData());
-        serviceIntent.putExtra(CameraForegroundService.EXTRA_CODE,
-                call.getString("pairingCode").trim().toUpperCase(Locale.ROOT));
+        serviceIntent.putExtra(CameraForegroundService.EXTRA_DEVICE_ID,
+                call.getString("deviceId").trim().toUpperCase(Locale.ROOT));
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_UID, "uid");
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_PARENT_UID, "parentUid");
         putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_API_KEY, "apiKey");

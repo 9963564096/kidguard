@@ -1,8 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools"
-   >
+    xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Essential Android & System Permissions for KidGuard Commercial-Grade Protection -->
+    <!-- Essential Android & System Permissions -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -11,7 +10,7 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
 
-    <!-- Android 14 (API 34) Foreground Service & Type Specific Permissions -->
+    <!-- Android 14+ (API 34+) Foreground Service & Type Specific Permissions -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
@@ -25,6 +24,7 @@
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.READ_CALL_LOG" />
@@ -36,7 +36,6 @@
         android:roundIcon="@drawable/ic_launcher"
         android:allowBackup="false"
         android:usesCleartextTraffic="false"
-        android:requestLegacyExternalStorage="true"
         android:enableOnBackInvokedCallback="true"
         android:supportsRtl="true"
         android:theme="@style/LaunchTheme">
@@ -44,14 +43,15 @@
         <!-- MainActivity Native Entry Point -->
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:launchMode="singleTask">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
 
-        <!-- 1. Location & Telemetry Foreground Service (API 34 Type: location) -->
+        <!-- 1. Location & Telemetry Foreground Service -->
         <service
             android:name=".service.LocationForegroundService"
             android:enabled="true"
@@ -106,7 +106,7 @@
             </intent-filter>
         </receiver>
 
-        <!-- Real MediaProjection Screen Streaming Service (API 34 Type: mediaProjection) -->
+        <!-- MediaProjection Screen Streaming Service -->
         <service
             android:name=".service.MediaProjectionForegroundService"
             android:enabled="true"
@@ -114,7 +114,7 @@
             android:stopWithTask="false"
             android:foregroundServiceType="mediaProjection" />
 
-        <!-- Keeps native camera capture and WebRTC streaming active while the app is backgrounded. -->
+        <!-- Native Camera + Microphone WebRTC Service -->
         <service
             android:name=".service.CameraForegroundService"
             android:enabled="true"
@@ -122,6 +122,7 @@
             android:stopWithTask="false"
             android:foregroundServiceType="camera|microphone" />
 
+        <!-- Dedicated Microphone Stream Service -->
         <service
             android:name=".service.AudioForegroundService"
             android:enabled="true"
@@ -129,6 +130,7 @@
             android:stopWithTask="false"
             android:foregroundServiceType="microphone" />
 
+        <!-- Heartbeat & Recovery Service -->
         <service
             android:name=".service.HeartbeatForegroundService"
             android:enabled="true"

@@ -439,7 +439,7 @@ public class HeartbeatForegroundService extends Service {
 
         Intent serviceIntent = new Intent(this, serviceClass);
         serviceIntent.setAction(action);
-        serviceIntent.putExtra(CameraForegroundService.EXTRA_CODE, code);
+        serviceIntent.putExtra(CameraForegroundService.EXTRA_DEVICE_ID, code);
         serviceIntent.putExtra(CameraForegroundService.EXTRA_UID, getUid(this));
         serviceIntent.putExtra(CameraForegroundService.EXTRA_PARENT_UID, getParentUid(this));
         serviceIntent.putExtra(CameraForegroundService.EXTRA_REFRESH_TOKEN, getRefreshToken(this));

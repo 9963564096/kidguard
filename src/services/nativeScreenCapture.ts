@@ -28,7 +28,7 @@ export interface NativeCameraServiceStatus {
 }
 
 export interface NativeStreamingOptions {
-  pairingCode: string;
+  deviceId: string;
   parentUid?: string;
   uid: string;
   apiKey: string;
@@ -36,6 +36,7 @@ export interface NativeStreamingOptions {
   refreshToken: string;
   iceServers: string;
   cameraFacing?: string;
+  requireAudioPermission?: boolean;
 }
 
 export interface NativeHeartbeatOptions {
@@ -51,7 +52,7 @@ export interface NativeHeartbeatOptions {
 }
 
 export interface NativeSwitchCameraOptions {
-  pairingCode: string;
+  deviceId: string;
   cameraFacing: 'front' | 'back';
   commandId?: string;
 }
@@ -84,7 +85,7 @@ interface NativeScreenCapturePlugin {
   startAudioService(options: NativeStreamingOptions): Promise<void>;
   stopCameraService(): Promise<void>;
   stopAudioService(): Promise<void>;
-  getActiveStreams(options: { pairingCode: string }): Promise<NativeActiveStreams>;
+  getActiveStreams(options: { deviceId: string }): Promise<NativeActiveStreams>;
   switchCamera(options: NativeSwitchCameraOptions): Promise<void>;
   startCapture(options: NativeStreamingOptions): Promise<{ started: boolean; status: string }>;
   stopCapture(): Promise<void>;

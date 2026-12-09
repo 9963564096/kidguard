@@ -1,21 +1,19 @@
 import 'dart:async';
-import 'package:flutter_webrtc/flutter_webrtc.dart';
-import 'rtdb_client_service.dart';
+import 'dart:convert';
+import 'package:flutter/services.dart';
 import 'foreground_task_service.dart';
+import 'rtdb_client_service.dart';
 
-/// Real WebRTC Remote Camera Streaming Service for Child Device
-/// Uses real device camera sensors via `flutter_webrtc` and exchanges SDP/ICE over Firebase RTDB.
 class CameraStreamService {
+  static const MethodChannel _channel =
+      MethodChannel('com.kidguard.app/native_stream');
+
   final RtdbClientService _rtdbClient;
   final ForegroundTaskService _foregroundService;
 
-  RTCPeerConnection? _peerConnection;
-  MediaStream? _localStream;
-  StreamSubscription? _signalingSubscription;
-  Timer? _signalingPollTimer;
-
   bool _isStreaming = false;
-  String _cameraFacing = 'back'; // 'back' | 'front'
+  bool _isDisposed = false;
+  String _cameraFacing = 'back';
   bool _isMicMuted = false;
   String _currentDeviceId = '';
   String _parentUid = '';
@@ -33,262 +31,211 @@ class CameraStreamService {
   bool get isStreaming => _isStreaming;
   String get cameraFacing => _cameraFacing;
   bool get isMicMuted => _isMicMuted;
-  MediaStream? get localStream => _localStream;
+  dynamic get localStream => null;
   String? get lastError => _lastError;
 
-  /// Starts real hardware camera feed and establishes WebRTC signaling
   Future<bool> startStream({
     required String deviceId,
     required String parentUid,
     String cameraFacing = 'back',
+    String uid = '',
+    String apiKey = '',
+    String databaseURL = '',
+    String refreshToken = '',
+    List<dynamic>? iceServers,
   }) async {
-    _currentDeviceId = deviceId.trim();
+    if (_isDisposed) return false;
+
+    final cleanedDeviceId = deviceId.trim();
+    if (cleanedDeviceId.isEmpty) {
+      _lastError = 'Device ID is required to start camera stream.';
+      if (!_isDisposed) onError?.call(_lastError!);
+      return false;
+    }
+
+    _currentDeviceId = cleanedDeviceId;
     _parentUid = parentUid;
     _cameraFacing = cameraFacing;
+    _lastError = null;
 
     try {
-      // 1. Release any existing stream
-      await stopStream(_currentDeviceId);
+      final started = await _channel.invokeMethod<bool>('startCameraService', {
+        'deviceId': _currentDeviceId,
+        'uid': uid,
+        'parentUid': _parentUid,
+        'apiKey': apiKey,
+        'databaseURL': databaseURL,
+        'refreshToken': refreshToken,
+        'iceServers': jsonEncode(
+          iceServers ??
+              [
+                {'urls': 'stun:stun.l.google.com:19302'},
+              ],
+        ),
+        'cameraFacing': _cameraFacing,
+        'mode': 'camera',
+      });
 
-      // 2. Request real device camera and microphone hardware tracks
-      final mediaConstraints = <String, dynamic>{
-        'audio': true,
-        'video': {
-          'facingMode': _cameraFacing == 'front' ? 'user' : 'environment',
-          'width': {'ideal': 1280},
-          'height': {'ideal': 720},
-          'frameRate': {'ideal': 24},
-        },
-      };
+      if (_isDisposed) return false;
 
-      _localStream = await navigator.mediaDevices.getUserMedia(mediaConstraints);
-
-      // 3. Initialize real WebRTC PeerConnection
-      final rtcConfig = <String, dynamic>{
-        'iceServers': [
-          {'urls': 'stun:stun.l.google.com:19302'},
-          {'urls': 'stun:stun1.l.google.com:19302'},
-          {'urls': 'stun:stun2.l.google.com:19302'},
-        ],
-        'sdpSemantics': 'unified-plan',
-      };
-
-      _peerConnection = await createPeerConnection(rtcConfig);
-
-      // Add local media tracks to WebRTC peer connection
-      for (final track in _localStream!.getTracks()) {
-        await _peerConnection!.addTrack(track, _localStream!);
+      if (started != true) {
+        _lastError = 'Native camera foreground service failed to start.';
+        _isStreaming = false;
+        if (!_isDisposed) onError?.call(_lastError!);
+        return false;
       }
 
-      // Handle ICE Candidates from physical device
-      _peerConnection!.onIceCandidate = (RTCIceCandidate candidate) async {
-        if (_currentDeviceId.isEmpty) return;
-        final candidateData = {
-          'candidate': candidate.candidate,
-          'sdpMid': candidate.sdpMid,
-          'sdpMLineIndex': candidate.sdpMLineIndex,
-          'parentUid': _parentUid,
-          'deviceId': _currentDeviceId,
-        };
-        await _rtdbClient.updatePath(
-          'devices/$_currentDeviceId/stream/childCandidates/${DateTime.now().millisecondsSinceEpoch}',
-          candidateData,
-        );
-      };
-
-      // 4. Update status in RTDB
       _isStreaming = true;
-      await _rtdbClient.updatePath(
-        'devices/$_currentDeviceId/stream',
-        {
-          'status': 'active',
-          'cameraFacing': _cameraFacing,
-          'micMuted': _isMicMuted,
-          'signalingReady': true,
-          'startedAt': DateTime.now().millisecondsSinceEpoch,
-          'parentUid': _parentUid,
-          'deviceId': _currentDeviceId,
-        },
-      );
+      try {
+        await _foregroundService.updateNotification(
+          title: 'KidGuard Camera Active',
+          text: 'Native foreground camera stream running ($_cameraFacing)',
+        );
+      } catch (_) {}
 
-      // 5. Start listening for Parent WebRTC Offer via RTDB
-      _startSignalingListener();
-
-      // 6. Update Android 14 Foreground Notification
-      await _foregroundService.updateNotification(
-        title: 'KidGuard Camera Active',
-        text: 'Live encrypted camera stream transmitting (Back Lens)',
-      );
-
+      if (_isDisposed) return true;
       onStreamStateChanged?.call(true);
       return true;
     } catch (e) {
-      _lastError = 'WebRTC Camera error: $e';
-      onError?.call(_lastError!);
       _isStreaming = false;
+      if (_isDisposed) return false;
+      _lastError = 'Camera bridge error: $e';
+      onError?.call(_lastError!);
       return false;
     }
   }
 
-  /// Listens for Parent SDP offer and answers via RTDB signaling
-  void _startSignalingListener() {
-    _signalingPollTimer?.cancel();
-    _signalingPollTimer = Timer.periodic(const Duration(milliseconds: 1500), (_) async {
-      if (!_isStreaming || _currentDeviceId.isEmpty || _peerConnection == null) return;
-
-      try {
-        final streamNode = await _rtdbClient.getPath('devices/$_currentDeviceId/stream');
-        if (streamNode is Map<String, dynamic>) {
-          // Check for incoming offer from Parent Console
-          final offer = streamNode['offer'] as Map<String, dynamic>?;
-          final answer = streamNode['answer'] as Map<String, dynamic>?;
-
-          if (offer != null && answer == null) {
-            final sdp = offer['sdp'] as String?;
-            final type = offer['type'] as String? ?? 'offer';
-
-            if (sdp != null && sdp.isNotEmpty) {
-              await _peerConnection!.setRemoteDescription(
-                RTCSessionDescription(sdp, type),
-              );
-
-              final createdAnswer = await _peerConnection!.createAnswer();
-              await _peerConnection!.setLocalDescription(createdAnswer);
-
-              await _rtdbClient.updatePath(
-                'devices/$_currentDeviceId/stream/answer',
-                {
-                  'type': createdAnswer.type,
-                  'sdp': createdAnswer.sdp,
-                  'answeredAt': DateTime.now().millisecondsSinceEpoch,
-                  'parentUid': _parentUid,
-                  'deviceId': _currentDeviceId,
-                },
-              );
-            }
-          }
-
-          // Process any parent ICE candidates
-          final parentCandidates = streamNode['parentCandidates'] as Map<String, dynamic>?;
-          if (parentCandidates != null) {
-            for (final candItem in parentCandidates.values) {
-              if (candItem is Map<String, dynamic>) {
-                final candStr = candItem['candidate'] as String?;
-                final sdpMid = candItem['sdpMid'] as String?;
-                final sdpMLineIndex = candItem['sdpMLineIndex'] as int?;
-                if (candStr != null) {
-                  await _peerConnection!.addCandidate(
-                    RTCIceCandidate(candStr, sdpMid, sdpMLineIndex),
-                  );
-                }
-              }
-            }
-          }
-        }
-      } catch (_) {}
-    });
-  }
-
-  /// Switches camera between front and back physical lenses
   Future<bool> switchCamera({
     required String deviceId,
     String? preferredFacing,
+    String commandId = '',
   }) async {
-    _currentDeviceId = deviceId.trim();
-    _cameraFacing = preferredFacing ?? (_cameraFacing == 'front' ? 'back' : 'front');
+    if (_isDisposed) return false;
 
-    if (_localStream != null) {
-      final videoTracks = _localStream!.getVideoTracks();
-      if (videoTracks.isNotEmpty) {
-        await Helper.switchCamera(videoTracks.first);
-      }
+    final cleanedDeviceId = deviceId.trim().isNotEmpty
+        ? deviceId.trim()
+        : _currentDeviceId.trim();
+    if (cleanedDeviceId.isEmpty) {
+      _lastError = 'Device ID is required to switch camera.';
+      if (!_isDisposed) onError?.call(_lastError!);
+      return false;
     }
 
-    if (_isStreaming) {
-      await _rtdbClient.updatePath(
-        'devices/$_currentDeviceId/stream',
-        {
-          'cameraFacing': _cameraFacing,
-          'parentUid': _parentUid,
-          'deviceId': _currentDeviceId,
-        },
-      );
-    }
-    return true;
-  }
+    final previousFacing = _cameraFacing;
+    final nextFacing =
+        preferredFacing ?? (_cameraFacing == 'front' ? 'back' : 'front');
 
-  /// Toggles microphone audio track
-  Future<bool> toggleAudioMute(String deviceId) async {
-    _currentDeviceId = deviceId.trim();
-    _isMicMuted = !_isMicMuted;
-
-    if (_localStream != null) {
-      for (final track in _localStream!.getAudioTracks()) {
-        track.enabled = !_isMicMuted;
-      }
-    }
-
-    if (_isStreaming) {
-      await _rtdbClient.updatePath(
-        'devices/$_currentDeviceId/stream',
-        {
-          'micMuted': _isMicMuted,
-          'parentUid': _parentUid,
-          'deviceId': _currentDeviceId,
-        },
-      );
-    }
-    return true;
-  }
-
-  /// Stops camera stream, releases hardware tracks, and updates RTDB
-  Future<bool> stopStream(String deviceId) async {
-    if (deviceId.isNotEmpty) _currentDeviceId = deviceId.trim();
-    _isStreaming = false;
-    _signalingPollTimer?.cancel();
-    _signalingPollTimer = null;
+    _currentDeviceId = cleanedDeviceId;
+    _cameraFacing = nextFacing;
+    _lastError = null;
 
     try {
-      // Stop and dispose real media stream hardware tracks
-      if (_localStream != null) {
-        for (final track in _localStream!.getTracks()) {
-          track.stop();
-        }
-        await _localStream!.dispose();
-        _localStream = null;
+      final switched = await _channel.invokeMethod<bool>('switchCamera', {
+        'deviceId': _currentDeviceId,
+        'cameraFacing': _cameraFacing,
+        'commandId': commandId.isEmpty
+            ? DateTime.now().millisecondsSinceEpoch.toString()
+            : commandId,
+        'mode': 'camera',
+      });
+
+      if (_isDisposed) return false;
+
+      if (switched != true) {
+        _cameraFacing = previousFacing;
+        _lastError = 'Native camera switch returned false.';
+        onError?.call(_lastError!);
+        return false;
       }
 
-      if (_peerConnection != null) {
-        await _peerConnection!.close();
-        await _peerConnection!.dispose();
-        _peerConnection = null;
-      }
+      return true;
+    } catch (e) {
+      _cameraFacing = previousFacing;
+      if (_isDisposed) return false;
+      _lastError = 'Camera switch bridge error: $e';
+      onError?.call(_lastError!);
+      return false;
+    }
+  }
 
-      if (_currentDeviceId.isNotEmpty) {
+  Future<bool> toggleAudioMute(String deviceId) async {
+    if (_isDisposed) return false;
+
+    final cleanedDeviceId = deviceId.trim().isNotEmpty
+        ? deviceId.trim()
+        : _currentDeviceId.trim();
+    if (cleanedDeviceId.isNotEmpty) {
+      _currentDeviceId = cleanedDeviceId;
+    }
+
+    final previousMuteState = _isMicMuted;
+    final nextMuteState = !_isMicMuted;
+    _isMicMuted = nextMuteState;
+    _lastError = null;
+
+    if (_isStreaming && _currentDeviceId.isNotEmpty) {
+      try {
         await _rtdbClient.updatePath(
           'devices/$_currentDeviceId/stream',
           {
-            'status': 'stopped',
-            'stoppedAt': DateTime.now().millisecondsSinceEpoch,
+            'micMuted': _isMicMuted,
             'parentUid': _parentUid,
             'deviceId': _currentDeviceId,
           },
         );
+      } catch (e) {
+        _isMicMuted = previousMuteState;
+        if (_isDisposed) return false;
+        _lastError = 'Mute update failed: $e';
+        onError?.call(_lastError!);
+        return false;
       }
+    }
 
+    if (_isDisposed) return false;
+    return true;
+  }
+
+  Future<bool> stopStream(String deviceId) async {
+    final cleanedDeviceId = deviceId.trim().isNotEmpty
+        ? deviceId.trim()
+        : _currentDeviceId.trim();
+    if (cleanedDeviceId.isNotEmpty) {
+      _currentDeviceId = cleanedDeviceId;
+    }
+
+    final wasStreaming = _isStreaming;
+    _isStreaming = false;
+    _lastError = null;
+
+    try {
+      await _channel.invokeMethod<bool>('stopCameraService', {
+        'deviceId': _currentDeviceId,
+        'mode': 'camera',
+      });
+    } catch (e) {
+      if (_isDisposed) return false;
+      _lastError = 'Stop camera bridge error: $e';
+      onError?.call(_lastError!);
+      return false;
+    }
+
+    try {
       await _foregroundService.updateNotification(
         title: 'KidGuard Protection Active',
         text: 'Continuous telemetry sync active',
       );
+    } catch (_) {}
 
+    if (!_isDisposed && wasStreaming) {
       onStreamStateChanged?.call(false);
-      return true;
-    } catch (e) {
-      return false;
     }
+    return true;
   }
 
   void dispose() {
-    stopStream(_currentDeviceId);
+    if (_isDisposed) return;
+    _isDisposed = true;
+    unawaited(stopStream(_currentDeviceId));
   }
 }

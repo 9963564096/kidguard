@@ -56,7 +56,7 @@ public class MediaProjectionForegroundService extends Service {
     private static final long COMMAND_POLL_INTERVAL_MS = 2000;
     private static final int MAX_FRAME_WIDTH = 480;
     private static volatile boolean captureActive;
-    private static volatile String activePairingCode;
+    private static volatile String activeDeviceId;
     private final ExecutorService rtdbExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean frameWritePending = new AtomicBoolean();
     private final AtomicBoolean databaseReconnectPending = new AtomicBoolean();
@@ -72,7 +72,7 @@ public class MediaProjectionForegroundService extends Service {
     private volatile boolean stopping;
     private volatile boolean stopStateWritePending;
     private long lastFrameAt;
-    private String pairingCode;
+    private String deviceId;
     private String parentUid;
     private FirebaseRtdbRestClient database;
     private String lastCommandId = "";
@@ -89,8 +89,8 @@ public class MediaProjectionForegroundService extends Service {
         return captureActive;
     }
 
-    public static boolean isCaptureActiveFor(String pairingCode) {
-        return pairingCode != null && captureActive && pairingCode.equals(activePairingCode);
+    public static boolean isCaptureActiveFor(String deviceId) {
+        return deviceId != null && captureActive && deviceId.equals(activeDeviceId);
     }
 
     @Override
@@ -105,14 +105,14 @@ public class MediaProjectionForegroundService extends Service {
         stopping = false;
         databaseReconnectPending.set(false);
 
-        pairingCode = intent.getStringExtra(CameraForegroundService.EXTRA_CODE);
+        deviceId = intent.getStringExtra(CameraForegroundService.EXTRA_DEVICE_ID);
         parentUid = intent.getStringExtra(CameraForegroundService.EXTRA_PARENT_UID);
         if (parentUid == null) parentUid = "";
         String uid = intent.getStringExtra(CameraForegroundService.EXTRA_UID);
         String apiKey = intent.getStringExtra(CameraForegroundService.EXTRA_API_KEY);
         String databaseUrl = intent.getStringExtra(CameraForegroundService.EXTRA_DATABASE_URL);
         String refreshToken = intent.getStringExtra(CameraForegroundService.EXTRA_REFRESH_TOKEN);
-        if (pairingCode == null || !pairingCode.matches("[A-Z0-9_-]{4,128}") ||
+        if (deviceId == null || !deviceId.matches("[A-Z0-9_-]{4,128}") ||
                 uid == null || !uid.matches("[A-Za-z0-9_-]{1,128}") ||
                 apiKey == null || apiKey.trim().isEmpty() ||
                 databaseUrl == null || databaseUrl.trim().isEmpty() ||
@@ -147,7 +147,7 @@ public class MediaProjectionForegroundService extends Service {
                 stopCapture(false);
                 return START_NOT_STICKY;
             }
-            activePairingCode = pairingCode;
+            activeDeviceId = deviceId;
             captureActive = true;
             startCapture();
             commandHandler.removeCallbacks(commandPoll);
@@ -276,8 +276,8 @@ public class MediaProjectionForegroundService extends Service {
 
     private void publishFrame(String jpeg, long timestamp) {
         FirebaseRtdbRestClient client = database;
-        String code = pairingCode;
-        if (stopping || client == null || code == null ||
+        String deviceId = this.deviceId;
+        if (stopping || client == null || deviceId == null ||
                 !frameWritePending.compareAndSet(false, true)) return;
         try {
             rtdbExecutor.execute(() -> {
@@ -292,8 +292,8 @@ public class MediaProjectionForegroundService extends Service {
                     payload.put("source", "native_media_projection");
                     payload.put("updatedAt", timestamp);
                     payload.put("parentUid", parentUid);
-                    payload.put("deviceId", code);
-                    client.patch("devices/" + code + "/screen", payload);
+                    payload.put("deviceId", deviceId);
+                    client.patch("devices/" + deviceId + "/screen", payload);
                     if (!stopping && databaseReconnectPending.compareAndSet(true, false)) {
                         sendStatus("reconnected", null);
                     }
@@ -322,14 +322,14 @@ public class MediaProjectionForegroundService extends Service {
 
     private void pollStopCommand() {
         FirebaseRtdbRestClient client = database;
-        String code = pairingCode;
-        if (stopping || client == null || code == null ||
+        String deviceId = this.deviceId;
+        if (stopping || client == null || deviceId == null ||
                 !commandPollPending.compareAndSet(false, true)) return;
         try {
             rtdbExecutor.execute(() -> {
                 try {
                     if (stopping) return;
-                    JSONObject command = client.get("devices/" + code + "/control");
+                    JSONObject command = client.get("devices/" + deviceId + "/control");
                     if (command == null) return;
                     String name = command.optString("cmd", command.optString("command", ""));
                     String commandId = command.optString("commandId", command.optString("id", ""));
@@ -345,8 +345,8 @@ public class MediaProjectionForegroundService extends Service {
                     ack.put("ack", true);
                     ack.put("executedAt", System.currentTimeMillis());
                     ack.put("parentUid", parentUid);
-                    ack.put("deviceId", code);
-                    client.patch("devices/" + code + "/control", ack);
+                    ack.put("deviceId", deviceId);
+                    client.patch("devices/" + deviceId + "/control", ack);
                     if (stopCommand) {
                         stopCapture(true);
                     } else if (!stopping) {
@@ -355,8 +355,8 @@ public class MediaProjectionForegroundService extends Service {
                         status.put("isSharing", true);
                         status.put("updatedAt", System.currentTimeMillis());
                         status.put("parentUid", parentUid);
-                        status.put("deviceId", code);
-                        client.patch("devices/" + code + "/screen", status);
+                        status.put("deviceId", deviceId);
+                        client.patch("devices/" + deviceId + "/screen", status);
                     }
                 } catch (Exception error) {
                     if (!stopping) Log.w(TAG, "Screen-share command poll failed.", error);
@@ -379,9 +379,9 @@ public class MediaProjectionForegroundService extends Service {
         stopping = true;
         commandHandler.removeCallbacks(commandPoll);
         captureActive = false;
-        activePairingCode = null;
+        activeDeviceId = null;
         boolean stopUpdateQueued = false;
-        if (publishStopState && database != null && pairingCode != null) {
+        if (publishStopState && database != null && deviceId != null) {
             try {
                 JSONObject payload = new JSONObject();
                 payload.put("status", "stopped");
@@ -389,13 +389,13 @@ public class MediaProjectionForegroundService extends Service {
                 payload.put("frame", JSONObject.NULL);
                 payload.put("stoppedAt", System.currentTimeMillis());
                 payload.put("parentUid", parentUid);
-                payload.put("deviceId", pairingCode);
+                payload.put("deviceId", deviceId);
                 FirebaseRtdbRestClient client = database;
-                String code = pairingCode;
+                String deviceId = this.deviceId;
                 stopStateWritePending = true;
                 rtdbExecutor.execute(() -> {
                     try {
-                        client.patch("devices/" + code + "/screen", payload);
+                        client.patch("devices/" + deviceId + "/screen", payload);
                     } catch (Exception error) {
                         Log.e(TAG, "Failed to publish screen stop state.", error);
                     } finally {
