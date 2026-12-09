@@ -29,7 +29,7 @@ import {
   database,
   ensureAuthenticatedUser,
   isEmailPasswordUser,
-  waitForAuthInitialization,
+  norm,
   sanitizeForRTDB,
   startHeartbeat,
   pushData,
@@ -100,7 +100,9 @@ export const sendRemoteControlCommand = async (
   if (user.uid !== parentUid) {
     throw new Error('Remote commands must be sent by the authenticated parent account.');
   }
-  const controlRef = ref(database, `devices/${deviceId.trim().toUpperCase()}/control`);
+  const normalizedDeviceId = norm(deviceId);
+  if (!normalizedDeviceId) return;
+  const controlRef = ref(database, `devices/${normalizedDeviceId}/control`);
   const commandId = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
   await update(controlRef, sanitizeForRTDB({
@@ -110,7 +112,7 @@ export const sendRemoteControlCommand = async (
     commandId,
     ...(extraPayload || {}),
     parentUid,
-    deviceId: deviceId.trim().toUpperCase(),
+    deviceId: normalizedDeviceId,
     sentBy: parentUid,
     ack: false,
     acknowledged: false,
@@ -166,9 +168,7 @@ class ConsoleErrorBoundary extends Component<{ children: ReactNode }, ErrorBound
 }
 
 const normalizeDeviceCode = (dev: ParentChildDevice): string =>
-  (dev.deviceId || dev.pairingCode || dev.childId || '')
-    .trim()
-    .toUpperCase();
+  norm(dev.deviceId || dev.pairingCode || dev.childId || '');
 
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }],
@@ -388,7 +388,13 @@ const AppContent: React.FC = () => {
       return;
     }
 
-    return onValue(ref(database, `devices/${deviceId.trim().toUpperCase()}/control`), (snapshot) => {
+    const normalizedDeviceId = norm(deviceId);
+    if (!normalizedDeviceId) {
+      setCommandFeedback(null);
+      return;
+    }
+
+    return onValue(ref(database, `devices/${normalizedDeviceId}/control`), (snapshot) => {
       const control = snapshot.val();
       if (!control?.cmd) {
         setCommandFeedback(null);
@@ -776,36 +782,34 @@ const AppContent: React.FC = () => {
 
     let active = true;
     let unsubscribe: (() => void) | undefined;
-    void waitForAuthInitialization().then(() => {
+    unsubscribe = onAuthStateChanged(auth, (user: any) => {
       if (!active) return;
-      unsubscribe = onAuthStateChanged(auth, (user: any) => {
-        if (isEmailPasswordUser(user)) {
-          childSessionStoppedRef.current = false;
-          const sessionUser = { uid: user.uid, email: user.email || '' };
-          saveParentSession(sessionUser);
-          setCurrentUser(sessionUser);
-          setIsAuthenticated(true);
-        } else {
-          void stopAllChildMonitoringAndStreams({
-            markOfflineInRtdb: false,
-            clearSession: true,
-          }).catch((error) => {
-            console.error('[KidGuard] Child session teardown after auth loss failed:', error);
+      if (isEmailPasswordUser(user)) {
+        childSessionStoppedRef.current = false;
+        const sessionUser = { uid: user.uid, email: user.email || '' };
+        saveParentSession(sessionUser);
+        setCurrentUser(sessionUser);
+        setIsAuthenticated(true);
+      } else {
+        void stopAllChildMonitoringAndStreams({
+          markOfflineInRtdb: false,
+          clearSession: true,
+        }).catch((error) => {
+          console.error('[KidGuard] Child session teardown after auth loss failed:', error);
+        });
+        setCurrentUser(null);
+        setIsAuthenticated(false);
+        setSelectedRole(null);
+        setDevices([]);
+        setTelemetryByCode({});
+        if (user) {
+          void fbSignOut().catch((error) => {
+            console.error('[KidGuard] Failed to clear a non-Email/Password Firebase session:', error);
           });
-          setCurrentUser(null);
-          setIsAuthenticated(false);
-          setSelectedRole(null);
-          setDevices([]);
-          setTelemetryByCode({});
-          if (user) {
-            void fbSignOut().catch((error) => {
-              console.error('[KidGuard] Failed to clear a non-Email/Password Firebase session:', error);
-            });
-          }
         }
-        setIsAuthLoading(false);
-      });
-    }).catch((error) => {
+      }
+      setIsAuthLoading(false);
+    }, (error) => {
       console.error('Firebase authentication initialization failed:', error);
       if (active) setIsAuthLoading(false);
     });

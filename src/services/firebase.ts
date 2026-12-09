@@ -218,16 +218,26 @@ export const sanitizeForRTDB = (data: any) =>
 const subscribeAfterAuthentication = (subscribe: () => () => void) => {
   let cancelled = false;
   let unsubscribe: (() => void) | undefined;
-  void ensureAuthenticatedUser().then(() => {
-    if (!cancelled) unsubscribe = subscribe();
-  }).catch((error) => console.error("Firebase authentication failed before RTDB subscription:", error));
+  let unsubscribeAuth: (() => void) | undefined;
+  unsubscribeAuth = onAuthStateChanged(auth, (user) => {
+    if (cancelled) return;
+    unsubscribe?.();
+    unsubscribe = undefined;
+    if (isEmailPasswordUser(user)) {
+      unsubscribe = subscribe();
+    }
+  }, (error) => {
+    console.error("Firebase authentication failed before RTDB subscription:", error);
+  });
   const unregisterCleanup = registerChildSessionCleanup(() => {
     cancelled = true;
+    unsubscribeAuth?.();
     unsubscribe?.();
     unsubscribe = undefined;
   });
   return () => {
     cancelled = true;
+    unsubscribeAuth?.();
     unsubscribe?.();
     unsubscribe = undefined;
     unregisterCleanup();

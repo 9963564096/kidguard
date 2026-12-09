@@ -114,13 +114,22 @@ export const startHeartbeat = (deviceId: string) => {
   const id = norm(deviceId);
   if (!id) return () => {};
   let cancelled = false;
+  let authUnsubscribe: (() => void) | undefined;
   let intervalId: number | undefined;
   let onRefs: ReturnType<typeof pathRef>[] = [];
   let registeredParentUid = "";
   let inFlightBeat: Promise<void> | null = null;
   const disconnectSetupPromises = new Map<string, Promise<void>>();
-  void ensureAuthenticatedUser().then(() => {
+  authUnsubscribe = onAuthStateChanged(auth, (user) => {
     if (cancelled) return;
+    if (!isEmailPasswordUser(user)) {
+      if (intervalId !== undefined) {
+        window.clearInterval(intervalId);
+        intervalId = undefined;
+      }
+      return;
+    }
+    if (intervalId !== undefined) window.clearInterval(intervalId);
     const presenceRef = pathRef(id, "presence/online");
     const onlineRef = pathRef(id, "online");
     onRefs = [presenceRef, onlineRef];
@@ -198,13 +207,14 @@ export const startHeartbeat = (deviceId: string) => {
     };
     runBeat();
     intervalId = window.setInterval(runBeat, 20000);
-  }).catch((error) => console.error("Firebase authentication failed before heartbeat:", error));
+  }, (error) => console.error("Firebase authentication failed before heartbeat:", error));
   return async () => {
     if (cancelled) {
       await inFlightBeat;
       return;
     }
     cancelled = true;
+    authUnsubscribe?.();
     if (intervalId !== undefined) window.clearInterval(intervalId);
     await inFlightBeat;
     await Promise.all([...disconnectSetupPromises.values()].map((setup) =>
@@ -243,12 +253,17 @@ export const watchData = (code: string, sub: string, cb: (val: any) => void) => 
   if (!c) return () => {};
   let cancelled = false;
   let unsubscribe: (() => void) | undefined;
-  void ensureAuthenticatedUser().then(() => {
+  const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
     if (cancelled) return;
-    unsubscribe = onValue(pathRef(c, sub), (snap) => cb(snap.val() ?? null));
-  }).catch((error) => console.error("Firebase authentication failed before RTDB subscription:", error));
+    unsubscribe?.();
+    unsubscribe = undefined;
+    if (isEmailPasswordUser(user)) {
+      unsubscribe = onValue(pathRef(c, sub), (snap) => cb(snap.val() ?? null));
+    }
+  }, (error) => console.error("Firebase authentication failed before RTDB subscription:", error));
   return () => {
     cancelled = true;
+    unsubscribeAuth();
     unsubscribe?.();
   };
 };
@@ -427,15 +442,20 @@ export const watchIce = (
   if (!c) return () => {};
   let cancelled = false;
   let unsubscribe: (() => void) | undefined;
-  void ensureAuthenticatedUser().then(() => {
+  const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
     if (cancelled) return;
-    unsubscribe = onChildAdded(pathRef(c, `${streamChannel(mode)}/${side}`), (snap) => {
-      const val = snap.val();
-      if (val) cb(val);
-    });
-  }).catch((error) => console.error("Firebase authentication failed before ICE subscription:", error));
+    unsubscribe?.();
+    unsubscribe = undefined;
+    if (isEmailPasswordUser(user)) {
+      unsubscribe = onChildAdded(pathRef(c, `${streamChannel(mode)}/${side}`), (snap) => {
+        const val = snap.val();
+        if (val) cb(val);
+      });
+    }
+  }, (error) => console.error("Firebase authentication failed before ICE subscription:", error));
   return () => {
     cancelled = true;
+    unsubscribeAuth();
     unsubscribe?.();
   };
 };
