@@ -425,11 +425,7 @@ public class NativeScreenCapturePlugin extends Plugin {
         CameraForegroundService.clearSavedStreamConfigurations(context);
         requestStopService(context, CameraForegroundService.class, CameraForegroundService.ACTION_STOP);
         requestStopService(context, AudioForegroundService.class, CameraForegroundService.ACTION_STOP);
-        requestStopService(
-                context,
-                MediaProjectionForegroundService.class,
-                MediaProjectionForegroundService.ACTION_STOP
-        );
+        context.stopService(new Intent(context, MediaProjectionForegroundService.class));
         requestStopService(context, HeartbeatForegroundService.class, HeartbeatForegroundService.ACTION_STOP);
         Context storageContext = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
             ? context.createDeviceProtectedStorageContext()

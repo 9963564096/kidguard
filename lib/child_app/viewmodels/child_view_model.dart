@@ -620,9 +620,17 @@ class ChildViewModel extends ChangeNotifier {
     _isRequestingScreenPermission = true;
     notifyListeners();
 
+    final deviceId = _deviceId.trim();
+    if (deviceId.isEmpty) {
+      _isRequestingScreenPermission = false;
+      _screenMirrorError = 'Device ID is required to start screen share';
+      notifyListeners();
+      return false;
+    }
+
     try {
       final success = await screenMirrorService.startScreenShare(
-        _deviceId,
+        deviceId: deviceId,
         parentUid: _parentUid ?? '',
         fps: fps,
         batteryLevel: _batteryLevel ?? 100,
@@ -646,7 +654,16 @@ class ChildViewModel extends ChangeNotifier {
   /// Stops Screen Mirroring cleanly
   Future<bool> stopScreenMirror() async {
     _isRequestingScreenPermission = false;
-    final success = await screenMirrorService.stopScreenShare(_deviceId);
+    final deviceId = _deviceId.trim();
+    if (deviceId.isEmpty) {
+      _screenMirrorError = 'Device ID is required to stop screen share';
+      notifyListeners();
+      return false;
+    }
+
+    final success = await screenMirrorService.stopScreenShare(
+      deviceId: deviceId,
+    );
     _screenMirrorError = null;
     notifyListeners();
     return success;
@@ -742,7 +759,10 @@ class ChildViewModel extends ChangeNotifier {
     locationService.stopTracking();
     batteryService.stopMonitoring();
     cameraStreamService.stopStream(_deviceId);
-    await screenMirrorService.stopScreenShare(_deviceId);
+    final deviceId = _deviceId.trim();
+    if (deviceId.isNotEmpty) {
+      await screenMirrorService.stopScreenShare(deviceId: deviceId);
+    }
     await audioStreamService.stopAudioStream(_deviceId);
 
     final oldParentUid = _parentUid;
