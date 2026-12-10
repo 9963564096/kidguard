@@ -11,12 +11,14 @@ import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
 import com.kidguard.app.plugin.NativeScreenCapturePlugin;
 import com.kidguard.app.receiver.BootCompletedReceiver;
+import com.kidguard.app.service.CrashReporter;
 
 public class MainActivity extends BridgeActivity {
   private BroadcastReceiver userPresentReceiver;
 
   @Override
   protected void onCreate(Bundle savedInstanceState) {
+    CrashReporter.install(this);
     registerPlugin(NativeScreenCapturePlugin.class);
     super.onCreate(savedInstanceState);
 

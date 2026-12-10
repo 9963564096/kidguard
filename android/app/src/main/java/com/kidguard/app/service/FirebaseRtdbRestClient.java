@@ -25,15 +25,41 @@ final class FirebaseRtdbRestClient {
     private final String apiKey;
     private final String databaseUrl;
     private final String expectedUid;
+    private final int maxAttempts;
+    private final int connectionTimeoutMs;
+    private final int readTimeoutMs;
     private String refreshToken;
     private String idToken;
     private long idTokenExpiresAt;
 
     FirebaseRtdbRestClient(String apiKey, String databaseUrl, String refreshToken, String expectedUid) {
+        this(
+                apiKey,
+                databaseUrl,
+                refreshToken,
+                expectedUid,
+                MAX_ATTEMPTS,
+                CONNECTION_TIMEOUT_MS,
+                READ_TIMEOUT_MS
+        );
+    }
+
+    FirebaseRtdbRestClient(
+            String apiKey,
+            String databaseUrl,
+            String refreshToken,
+            String expectedUid,
+            int maxAttempts,
+            int connectionTimeoutMs,
+            int readTimeoutMs
+    ) {
         if (apiKey == null || apiKey.trim().isEmpty() ||
                 refreshToken == null || refreshToken.trim().isEmpty() ||
                 expectedUid == null || !expectedUid.matches("[A-Za-z0-9_-]{1,128}")) {
             throw new IllegalArgumentException("Authenticated Email & Password credentials are required.");
+        }
+        if (maxAttempts < 1 || connectionTimeoutMs < 1 || readTimeoutMs < 1) {
+            throw new IllegalArgumentException("Firebase request limits must be positive.");
         }
         this.apiKey = apiKey;
         String normalizedUrl = databaseUrl.replaceAll("/+$", "");
@@ -43,6 +69,9 @@ final class FirebaseRtdbRestClient {
         this.databaseUrl = normalizedUrl;
         this.refreshToken = refreshToken;
         this.expectedUid = expectedUid;
+        this.maxAttempts = maxAttempts;
+        this.connectionTimeoutMs = connectionTimeoutMs;
+        this.readTimeoutMs = readTimeoutMs;
     }
 
     synchronized void clearCredentials() {
@@ -73,10 +102,14 @@ final class FirebaseRtdbRestClient {
         request("PUT", path, data.toString());
     }
 
+    synchronized void post(String path, JSONObject data) throws IOException {
+        request("POST", path, data.toString());
+    }
+
     private String request(String method, String path, String body) throws IOException {
         String cleanPath = path.replaceAll("^/+", "");
         boolean refreshedAfterUnauthorized = false;
-        for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
             String token = getIdToken();
             try {
                 URL url = new URL(databaseUrl + "/" + cleanPath + ".json?auth=" + encode(token));
@@ -86,14 +119,14 @@ final class FirebaseRtdbRestClient {
                     idToken = null;
                     idTokenExpiresAt = 0;
                     refreshedAfterUnauthorized = true;
-                } else if (isRetryable(error.statusCode) && attempt < MAX_ATTEMPTS - 1) {
+                } else if (isRetryable(error.statusCode) && attempt < maxAttempts - 1) {
                     waitBeforeRetry(attempt);
                 } else {
                     Log.e(TAG, "Realtime Database request failed with HTTP " + error.statusCode + ".");
                     throw error;
                 }
             } catch (IOException error) {
-                if (attempt == MAX_ATTEMPTS - 1) throw error;
+                if (attempt == maxAttempts - 1) throw error;
                 waitBeforeRetry(attempt);
             }
         }
@@ -106,11 +139,29 @@ final class FirebaseRtdbRestClient {
 
     private String executeRequest(String method, URL url, String body, String contentType)
             throws IOException {
+        return executeRequest(
+                method,
+                url,
+                body,
+                contentType,
+                connectionTimeoutMs,
+                readTimeoutMs
+        );
+    }
+
+    private String executeRequest(
+            String method,
+            URL url,
+            String body,
+            String contentType,
+            int connectTimeoutMs,
+            int readTimeoutMs
+    ) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         try {
             connection.setRequestMethod(method);
-            connection.setConnectTimeout(CONNECTION_TIMEOUT_MS);
-            connection.setReadTimeout(READ_TIMEOUT_MS);
+            connection.setConnectTimeout(connectTimeoutMs);
+            connection.setReadTimeout(readTimeoutMs);
             connection.setRequestProperty("Accept", "application/json");
             if (body != null) {
                 connection.setDoOutput(true);
@@ -143,7 +194,7 @@ final class FirebaseRtdbRestClient {
         String body = "grant_type=refresh_token&refresh_token=" + encode(refreshToken);
         String response = null;
         URL url = new URL("https://securetoken.googleapis.com/v1/token?key=" + encode(apiKey));
-        for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
             try {
                 response = executeRequest(
                         "POST",
@@ -153,14 +204,14 @@ final class FirebaseRtdbRestClient {
                 );
                 break;
             } catch (HttpStatusException error) {
-                if (isRetryable(error.statusCode) && attempt < MAX_ATTEMPTS - 1) {
+                if (isRetryable(error.statusCode) && attempt < maxAttempts - 1) {
                     waitBeforeRetry(attempt);
                 } else {
                     Log.e(TAG, "Firebase token refresh failed with HTTP " + error.statusCode + ".");
                     throw error;
                 }
             } catch (IOException error) {
-                if (attempt == MAX_ATTEMPTS - 1) throw error;
+                if (attempt == maxAttempts - 1) throw error;
                 waitBeforeRetry(attempt);
             }
         }
